@@ -1,0 +1,12 @@
+# Reference repositories (cloned locally for analysis)
+_refs/
+
+# Binaries, test artifacts, and IDE/OS files
+bin/
+dist/
+.agents/bin/
+*.test
+*.out
+coverage.txt
+.env
+.DS_Store

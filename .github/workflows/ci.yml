@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Static analysis (CGO_ENABLED=0)
+        run: CGO_ENABLED=0 go vet ./...
+
+      - name: Race-detector test suite
+        run: go test -count=1 -race ./...
+
+      - name: Verify E2E build tag compilation
+        run: CGO_ENABLED=0 go test -tags=e2e -c -o /dev/null .
+
+      - name: Fuzz smoke checks
+        run: |
+          for spec in \
+            "./types FuzzAnyComponentUnmarshal" \
+            "./types FuzzAPIErrorUnmarshal" \
+            "./types FuzzMessageDataUnmarshal" \
+            "./router FuzzPatternCompileAndMatch" \
+            "./router FuzzVerifySignature" \
+            "./gateway FuzzLimitedDecompReader" \
+            "./gateway FuzzCompressedStreamBounds" \
+            "./voice FuzzParseIPDiscoveryPacket" \
+            "./voice FuzzOpenRTP" \
+            "./voice FuzzReadULEB128" \
+            "./voice FuzzParseServerBinaryFrame" \
+            "./rest FuzzParseRoute" \
+            "./snowflake FuzzSnowflakeParseAndJSON"; do
+            set -- $spec
+            go test -fuzz="^${2}$" -fuzztime=2s "$1"
+          done
+
+      - name: Benchmarks
+        run: go test -run=^$ -bench=. -benchmem . ./cache/...
+
+      - name: DAG & OpenAPI v10 specdiff verification
+        run: |
+          CGO_ENABLED=0 go run ./internal/mcp/cmd/discord-go-mcp --call=go_list_packages
+          CGO_ENABLED=0 go run ./internal/mcp/cmd/discord-go-mcp --call=discord_specdiff_routes
+          CGO_ENABLED=0 go run ./internal/mcp/cmd/discord-go-mcp --call=discord_specdiff_gateway_events
