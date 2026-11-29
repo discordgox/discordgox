@@ -1,6 +1,31 @@
-# discord.go
+<div align="center">
+	<p>
+		<img src=".github/DiscordGoX.png" width="546" alt="DiscordGoX" />
+	</p>
+	<p>
+		<a href="https://discord.gg/luppux"><img src="https://img.shields.io/badge/join_us-on_discord-5865F2?logo=discord&logoColor=white" alt="Discord server" /></a>
+		<a href="https://github.com/discordgox/discordgox/actions"><img src="https://github.com/discordgox/discordgox/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
+		<a href="https://pkg.go.dev/github.com/discordgox/discordgox"><img src="https://pkg.go.dev/badge/github.com/discordgox/discordgox.svg" alt="Go Reference" /></a>
+	</p>
+</div>
 
-`discord.go` (`github.com/discordgox/discordgox`) is a modular Go 1.27+ library for Discord API v10, Gateway v10, HTTP Ed25519 Interactions, and Voice Gateway v8. The core module is pure Go (`CGO_ENABLED=0`) with two external runtime dependencies: `github.com/coder/websocket` and `github.com/klauspost/compress`.
+## About
+
+`discordgox` (`github.com/discordgox/discordgox`) is a pure-Go (`CGO_ENABLED=0`) library for Go 1.27+ covering Discord API v10, Gateway v10, HTTP Ed25519 Interactions, and Voice Gateway v8. It uses `encoding/json/v2` internally while keeping stdlib `encoding/json` compatibility and ships with two external runtime dependencies: `github.com/coder/websocket` and `github.com/klauspost/compress`.
+
+## Packages
+
+All packages below live in the single Go module `github.com/discordgox/discordgox` and can be imported together or standalone:
+
+- [`github.com/discordgox/discordgox`](.) (`package discord`): top-level `Client`, event dispatcher, interaction `Router`, live sub-managers, and voice orchestration.
+- [`rest`](rest): standalone Discord REST API v10 client, dynamic `X-RateLimit-Bucket` coalescing, streaming multipart uploads, and `iter.Seq2` paginators.
+- [`gateway`](gateway): multi-shard Gateway v10 WebSocket manager, `zstd-stream`/`zlib-stream` compression, `SessionStore`, and `IdentifyThrottler`.
+- [`cache`](cache): 32-shard LRU/TTL `MemoryStore`, `ScopedStore` secondary indexes, `WithSafeClones`, and `Sweeper`.
+- [`builders`](builders): validated payload builders for embeds, messages, commands, components, Components v2, modals, polls, channels, roles, and AutoMod rules.
+- [`router`](router): parametric custom ID matcher and `WebhookHandler` with Ed25519 request verification.
+- [`voice`](voice): Voice Gateway v8 signaling, UDP IP discovery, `aead_aes256_gcm_rtpsize` RTP transport, and `DAVECoordinator`.
+- [`collectors`](collectors): generic context-aware `Collector` and `Await` helpers over `iter.Seq`.
+- [`types`](types), [`bitfield`](bitfield), [`permissions`](permissions), [`formatters`](formatters), [`snowflake`](snowflake), [`option`](option), [`metrics`](metrics): Discord v10 data models, permission math, markdown/escapers, snowflakes, 2-state/3-state optionals, and opt-in telemetry.
 
 ## Requirements
 
@@ -76,4 +101,10 @@ Read the guides in [docs/README.md](docs/README.md):
 9. [Sharding, Voice, and Observability](docs/sharding-voice-and-observability.md)
 10. [Architecture and Production Readiness](docs/architecture-and-production.md)
 
-A standalone integration and stress bot using only Go stdlib and this library is available in [testbot/README.md](testbot/README.md).
+## Contributing
+
+Before opening a pull request, check existing issues, keep changes focused, and run the verification suite (`CGO_ENABLED=0 go vet ./...` and `go test -count=1 -race ./...`). See [AGENTS.md](AGENTS.md) for package layering and JSON compatibility rules.
+
+## Help
+
+For questions, bug reports, or help using `discordgox`, join the Discord server at [discord.gg/luppux](https://discord.gg/luppux) or open an issue on GitHub.
