@@ -107,7 +107,7 @@ Read the guides in [docs/README.md](docs/README.md):
 
 ## Contributing
 
-Before opening a pull request, check existing issues, keep changes focused, and run the verification suite (`CGO_ENABLED=0 go vet ./...` and `go test -count=1 -race ./...`). See [AGENTS.md](AGENTS.md) for package layering and JSON compatibility rules.
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request, and run `CGO_ENABLED=0 go vet ./...` and `go test -count=1 -race ./...`. See [AGENTS.md](AGENTS.md) for package layering and JSON compatibility rules.
 
 ## Help
 

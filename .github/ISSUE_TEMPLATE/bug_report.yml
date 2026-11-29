@@ -1,0 +1,35 @@
+name: Bug report
+description: Report a bug or unexpected behavior in discordgox
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for reporting a bug. Check existing issues before opening a new one.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Minimal Go snippet or test case showing the issue. Remove any bot tokens or secrets.
+      render: go
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Library and Go version
+      placeholder: "e.g. discordgox v0.1.0, Go 1.27.4"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output or logs
+      render: text

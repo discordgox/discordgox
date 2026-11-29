@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Discord Support Server
+    url: https://discord.gg/luppux
+    about: Ask questions and get help using discordgox on Discord.
+  - name: GitHub Discussions
+    url: https://github.com/discordgox/discordgox/discussions
+    about: Discuss design ideas and usage patterns.

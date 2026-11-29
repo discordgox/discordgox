@@ -1,0 +1,23 @@
+name: Feature request
+description: Propose a new Discord API v10 feature or improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the Discord API endpoint, Gateway event, or library capability needed.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API
+      description: Sketch how callers would use it in Go.
+      render: go
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional context
+      description: Links to Discord API documentation or related issues.
