@@ -1,10 +1,10 @@
 package formatters
 
 import (
+	"github.com/discordgox/discordgox/snowflake"
+	"strings"
 	"testing"
 	"time"
-
-	"github.com/discordgox/discordgox/snowflake"
 )
 
 func TestMarkdownAndMentions(t *testing.T) {
@@ -101,5 +101,19 @@ func TestEscapersAndColors(t *testing.T) {
 	}
 	if _, err := ParseHexColor("#ZZZZZZ"); err == nil {
 		t.Fatal("expected invalid hex error")
+	}
+}
+
+func TestEscapeCodeBlockLeavesNoFence(t *testing.T) {
+	for _, in := range []string{"```", "````", "``````", "a ````` b"} {
+		if out := EscapeCodeBlock(in); strings.Contains(out, "```") {
+			t.Fatalf("EscapeCodeBlock(%q) = %q still contains a fence", in, out)
+		}
+	}
+}
+
+func TestEscapeMarkdownSingleLineQuote(t *testing.T) {
+	if got := EscapeMarkdown("> quoted"); !strings.HasPrefix(got, `\>`) {
+		t.Fatalf("EscapeMarkdown(\"> quoted\") = %q, want leading escaped >", got)
 	}
 }
