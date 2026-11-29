@@ -3,7 +3,7 @@
 		<picture>
 			<source media="(prefers-color-scheme: dark)" srcset=".github/discordgox-dark.png">
 			<source media="(prefers-color-scheme: light)" srcset=".github/discordgox-light.png">
-			<img alt="DiscordGoX" src=".github/discordgox-light.png" width="546">
+			<img alt="DiscordGoX" src=".github/discordgox-light.png" width="700">
 		</picture>
 	</p>
 	<p>
