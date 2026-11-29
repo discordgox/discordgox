@@ -1,9 +1,9 @@
 <div align="center">
-	<p>
+	<p align="center">
 		<picture>
-			<source media="(prefers-color-scheme: dark)" srcset=".github/DiscordGoX_Logo.png" />
-			<source media="(prefers-color-scheme: light)" srcset=".github/DiscordGoX_Logo_Light.png" />
-			<img src=".github/DiscordGoX_Logo_Light.png" width="546" alt="DiscordGoX" />
+			<source media="(prefers-color-scheme: dark)" srcset=".github/discordgox-dark.png">
+			<source media="(prefers-color-scheme: light)" srcset=".github/discordgox-light.png">
+			<img alt="DiscordGoX" src=".github/discordgox-light.png" width="546">
 		</picture>
 	</p>
 	<p>
