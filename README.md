@@ -15,13 +15,13 @@
 
 ## About
 
-`discordgox` (`github.com/discordgox/discordgox`) is a pure-Go (`CGO_ENABLED=0`) library for Go 1.27+ covering Discord API v10, Gateway v10, HTTP Ed25519 Interactions, and Voice Gateway v8. It uses `encoding/json/v2` internally while keeping stdlib `encoding/json` compatibility and ships with two external runtime dependencies: `github.com/coder/websocket` and `github.com/klauspost/compress`.
+[discordgox](https://pkg.go.dev/github.com/discordgox/discordgox) is a pure-Go (`CGO_ENABLED=0`) library for Go 1.27+ covering the [Discord API v10](https://discord.com/developers/docs/intro), Gateway v10, HTTP Ed25519 Interactions, and Voice Gateway v8. It uses `encoding/json/v2` internally while keeping stdlib `encoding/json` compatibility and ships with two external runtime dependencies: [coder/websocket](https://github.com/coder/websocket) and [klauspost/compress](https://github.com/klauspost/compress).
 
 ## Packages
 
-All packages below live in the single Go module `github.com/discordgox/discordgox` and can be imported together or standalone:
+All packages below live in the [discordgox](https://pkg.go.dev/github.com/discordgox/discordgox) Go module and can be imported together or standalone:
 
-- [`github.com/discordgox/discordgox`](.) (`package discord`): top-level `Client`, event dispatcher, interaction `Router`, live sub-managers, and voice orchestration.
+- [`discord`](.) (root package): top-level `Client`, event dispatcher, interaction `Router`, live sub-managers, and voice orchestration.
 - [`rest`](rest): standalone Discord REST API v10 client, dynamic `X-RateLimit-Bucket` coalescing, streaming multipart uploads, and `iter.Seq2` paginators.
 - [`gateway`](gateway): multi-shard Gateway v10 WebSocket manager, `zstd-stream`/`zlib-stream` compression, `SessionStore`, and `IdentifyThrottler`.
 - [`cache`](cache): 32-shard LRU/TTL `MemoryStore`, `ScopedStore` secondary indexes, `WithSafeClones`, and `Sweeper`.
@@ -111,4 +111,4 @@ Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code
 
 ## Help
 
-For questions, bug reports, or help using `discordgox`, join the Discord server at [discord.gg/luppux](https://discord.gg/luppux) or open an issue on GitHub.
+For questions, bug reports, or help using `discordgox`, join the [Discord server](https://discord.gg/luppux) or [open an issue on GitHub](https://github.com/discordgox/discordgox/issues).
