@@ -1,6 +1,6 @@
 <div align="center">
 	<p>
-		<img src=".github/DiscordGoX.png" width="546" alt="DiscordGoX" />
+		<img src=".github/DiscordGoX_Logo.png" width="546" alt="DiscordGoX" />
 	</p>
 	<p>
 		<a href="https://discord.gg/luppux"><img src="https://img.shields.io/badge/join_us-on_discord-5865F2?logo=discord&logoColor=white" alt="Discord server" /></a>
