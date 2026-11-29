@@ -1,6 +1,9 @@
 # Reference repositories (cloned locally for analysis)
 _refs/
 
+# Local live test bot
+testbot/
+
 # Binaries, test artifacts, and IDE/OS files
 bin/
 dist/
