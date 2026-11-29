@@ -20,6 +20,13 @@ jobs:
       - name: Static analysis (CGO_ENABLED=0)
         run: CGO_ENABLED=0 go vet ./...
 
+      - name: Verify examples (CGO_ENABLED=0)
+        run: |
+          for dir in _examples/*/; do
+            CGO_ENABLED=0 go vet "./${dir%/}"
+            CGO_ENABLED=0 go build -o /dev/null "./${dir%/}"
+          done
+
       - name: Race-detector test suite
         run: go test -count=1 -race ./...
 

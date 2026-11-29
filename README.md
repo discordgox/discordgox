@@ -90,6 +90,19 @@ func main() {
 - **Opt-in observability**: `metrics.Recorder` (or `metrics.Funcs`) receives REST, Gateway, and Cache callbacks when attached via `WithMetrics`. No background stats collector runs unless configured.
 - **Voice Gateway v8 framing**: Implements `aead_aes256_gcm_rtpsize` UDP transport, UDP IP discovery, and the `voice.DAVECoordinator` state machine. Note that live Discord voice servers require an external `voice.DAVEEngine` implementation for DAVE E2EE (`4017` enforcement).
 
+## Examples
+
+Runnable examples for Gateway bots, slash commands, Components v2, modals, collectors, standalone REST pagination, Ed25519 HTTP webhooks, caching, and sharding live in [`_examples/README.md`](_examples/README.md):
+
+- [Ping Pong](_examples/ping_pong/main.go): basic Gateway events and message replies
+- [Slash Commands](_examples/slash_commands/main.go): `Router`, subcommands, autocomplete, context menus, and `SmartSync`
+- [Components and Modals](_examples/components_and_modals/main.go): buttons, select menus, Components v2, and modals
+- [Collectors](_examples/collectors/main.go): `AwaitComponent` and `CollectMessages` streams
+- [REST and Pagination](_examples/rest_and_pagination/main.go): standalone `rest.Client`, `PaginateMessages`, embeds, and file uploads
+- [Webhook Interactions](_examples/webhook_interactions/main.go): HTTP Ed25519 webhook server
+- [Cache and Sub-Managers](_examples/cache_and_submanagers/main.go): `WithSafeClones`, `Sweeper`, `metrics.Funcs`, and live sub-managers
+- [Sharding](_examples/sharding/main.go): `zstd-stream` sharding, ordered workers, and `CloseResumable`
+
 ## Documentation
 
 Read the guides in [docs/README.md](docs/README.md):
