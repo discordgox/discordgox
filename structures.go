@@ -5,15 +5,15 @@ import (
 	"errors"
 	"time"
 
-	"github.com/discordgox/discord.go/builders"
-	"github.com/discordgox/discord.go/cache"
-	"github.com/discordgox/discord.go/collectors"
-	"github.com/discordgox/discord.go/formatters"
-	"github.com/discordgox/discord.go/gateway"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/permissions"
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/builders"
+	"github.com/discordgox/discordgox/cache"
+	"github.com/discordgox/discordgox/collectors"
+	"github.com/discordgox/discordgox/formatters"
+	"github.com/discordgox/discordgox/gateway"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/permissions"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/types"
 )
 
 var (

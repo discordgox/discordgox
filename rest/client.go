@@ -17,12 +17,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/discordgox/discord.go/metrics"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/metrics"
+	"github.com/discordgox/discordgox/types"
 )
 
 // DefaultUserAgent is the User-Agent header sent on REST requests unless overridden by WithUserAgent.
-const DefaultUserAgent = "DiscordBot (https://github.com/discordgox/discord.go, 1.0.0)"
+const DefaultUserAgent = "DiscordBot (https://github.com/discordgox/discordgox, 1.0.0)"
 
 // CustomAuth overrides the Client's default token for a single REST request.
 type CustomAuth struct {

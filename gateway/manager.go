@@ -9,11 +9,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/metrics"
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/metrics"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
 )
 
 // ShardIDForGuild calculates the shard responsible for guildID given total shardCount,

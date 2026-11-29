@@ -6,8 +6,8 @@ import (
 	"net/url"
 	"strconv"
 
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
 )
 
 // ReactionType selects standard vs super (burst) reactions.

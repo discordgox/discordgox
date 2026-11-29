@@ -7,12 +7,12 @@ This guide covers installing `discord.go`, choosing Gateway intents, configuring
 `discord.go` requires **Go 1.27 or newer** because it imports `encoding/json/v2`, `encoding/json/jsontext`, and `iter.Seq`/`iter.Seq2`.
 
 ```bash
-go get github.com/discordgox/discord.go
+go get github.com/discordgox/discordgox
 ```
 
 ## Choosing Intents
 
-Import `github.com/discordgox/discord.go/bitfield` to pass Gateway intents when constructing a client:
+Import `github.com/discordgox/discordgox/bitfield` to pass Gateway intents when constructing a client:
 
 ```go
 intents := bitfield.IntentsNonPrivileged |
@@ -41,9 +41,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/discordgox/discord.go"
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/cache"
+	"github.com/discordgox/discordgox"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/cache"
 )
 
 func main() {

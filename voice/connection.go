@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 // Status represents the lifecycle state of a Discord Voice Connection.

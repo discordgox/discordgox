@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 // ImageFormat selects the output format for Discord CDN URLs.

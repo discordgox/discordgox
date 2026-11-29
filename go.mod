@@ -1,4 +1,4 @@
-module github.com/discordgox/discord.go
+module github.com/discordgox/discordgox
 
 go 1.27.0
 

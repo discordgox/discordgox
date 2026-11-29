@@ -7,15 +7,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/discordgox/discord.go"
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/builders"
-	"github.com/discordgox/discord.go/cache"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/router"
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
-	"github.com/discordgox/discord.go/voice"
+	"github.com/discordgox/discordgox"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/builders"
+	"github.com/discordgox/discordgox/cache"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/router"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
+	"github.com/discordgox/discordgox/voice"
 )
 
 func BenchmarkSnowflakeParse(b *testing.B) {

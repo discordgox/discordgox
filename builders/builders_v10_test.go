@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
 )
 
 func TestEmbedFrom(t *testing.T) {

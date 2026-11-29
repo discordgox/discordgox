@@ -3,7 +3,7 @@ package rest_test
 import (
 	"testing"
 
-	"github.com/discordgox/discord.go/rest"
+	"github.com/discordgox/discordgox/rest"
 )
 
 func FuzzParseRoute(f *testing.F) {

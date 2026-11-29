@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 // Param represents a captured path/custom_id parameter from a Pattern match.

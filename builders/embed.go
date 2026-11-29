@@ -5,9 +5,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/discordgox/discord.go/formatters"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/formatters"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/types"
 )
 
 // EmbedBuilder constructs and validates a Discord message embed.

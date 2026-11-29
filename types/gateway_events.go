@@ -3,8 +3,8 @@ package types
 import (
 	"time"
 
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 // RequestGuildMembersData is the outgoing Gateway Opcode 8 payload for chunking guild members.

@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/types"
 )
 
 // SweeperConfig configures periodic cache eviction across StateCache stores.

@@ -5,10 +5,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/types"
 )
 
 // RoleBuilder constructs and validates guild role creation and modification payloads.

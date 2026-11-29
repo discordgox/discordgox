@@ -1,9 +1,9 @@
 package types
 
 import (
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 // PremiumType indicates a Discord Nitro subscription tier.

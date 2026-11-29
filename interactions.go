@@ -8,13 +8,13 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/builders"
-	"github.com/discordgox/discord.go/cache"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/router"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/builders"
+	"github.com/discordgox/discordgox/cache"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/router"
+	"github.com/discordgox/discordgox/types"
 )
 
 // ErrInteractionAlreadyAcknowledged is returned when sending a second initial

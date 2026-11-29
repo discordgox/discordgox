@@ -4,9 +4,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
 )
 
 // ActivityBuilder constructs a Discord bot/presence ActivityData payload.

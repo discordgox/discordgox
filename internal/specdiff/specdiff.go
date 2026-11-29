@@ -18,8 +18,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 // EndpointSpec describes a single Discord REST API v10 endpoint in the catalog.

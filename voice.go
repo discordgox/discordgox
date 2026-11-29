@@ -6,9 +6,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/types"
-	"github.com/discordgox/discord.go/voice"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/types"
+	"github.com/discordgox/discordgox/voice"
 )
 
 // JoinVoiceOptions configures joining a guild voice or stage channel.

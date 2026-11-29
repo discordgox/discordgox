@@ -14,14 +14,14 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/discordgox/discord.go/cache"
-	"github.com/discordgox/discord.go/gateway"
-	"github.com/discordgox/discord.go/metrics"
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/router"
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
-	"github.com/discordgox/discord.go/voice"
+	"github.com/discordgox/discordgox/cache"
+	"github.com/discordgox/discordgox/gateway"
+	"github.com/discordgox/discordgox/metrics"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/router"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
+	"github.com/discordgox/discordgox/voice"
 )
 
 // ErrMissingToken indicates Connect/Start was called without a bot token.

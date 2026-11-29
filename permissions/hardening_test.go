@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/discordgox/discord.go/bitfield"
+	"github.com/discordgox/discordgox/bitfield"
 )
 
 func TestBasePermissionsAtAppliesTimeout(t *testing.T) {

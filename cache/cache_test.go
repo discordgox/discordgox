@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
 )
 
 func TestCollectionOperationsAndConcurrency(t *testing.T) {

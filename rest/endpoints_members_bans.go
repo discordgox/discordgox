@@ -7,9 +7,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
 )
 
 // ListGuildMembersParams configures GET /guilds/{guild.id}/members.

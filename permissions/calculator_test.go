@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 func TestComputeChannelPermissionsHierarchy(t *testing.T) {

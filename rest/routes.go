@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 const (

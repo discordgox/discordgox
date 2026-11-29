@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/types"
 )
 
 // WithPresence sets the initial Gateway presence payload sent in IDENTIFY (Op 2).

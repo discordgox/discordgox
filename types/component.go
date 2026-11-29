@@ -7,8 +7,8 @@ import (
 	"reflect"
 	"slices"
 
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 // ComponentType identifies the Discord UI component kind (v1 + Components v2).

@@ -1,6 +1,6 @@
 # REST and Pagination
 
-Package `rest` (`github.com/discordgox/discord.go/rest`) can be used either through `client.REST` or as a standalone REST client (`rest.New`).
+Package `rest` (`github.com/discordgox/discordgox/rest`) can be used either through `client.REST` or as a standalone REST client (`rest.New`).
 
 ## Initialization and Options
 

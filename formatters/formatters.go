@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 // TimestampStyle controls how Discord renders a formatted Unix timestamp.

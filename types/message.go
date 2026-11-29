@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 // Nonce represents a Discord message nonce encoded on the wire as either a JSON

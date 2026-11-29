@@ -5,11 +5,11 @@ import (
 	"iter"
 	"slices"
 
-	"github.com/discordgox/discord.go/builders"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/builders"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
 )
 
 // Messages returns a ChannelMessageManager for this channel.

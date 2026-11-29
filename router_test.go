@@ -18,13 +18,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/discordgox/discord.go"
-	"github.com/discordgox/discord.go/builders"
-	"github.com/discordgox/discord.go/collectors"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/router"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox"
+	"github.com/discordgox/discordgox/builders"
+	"github.com/discordgox/discordgox/collectors"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/router"
+	"github.com/discordgox/discordgox/types"
 )
 
 func signDiscordHTTP(req *http.Request, priv ed25519.PrivateKey, ts string, body []byte) {

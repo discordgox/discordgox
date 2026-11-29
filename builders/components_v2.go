@@ -5,9 +5,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/discordgox/discord.go/formatters"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/formatters"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/types"
 )
 
 // TextDisplayBuilder constructs a Components v2 markdown TextDisplay component.

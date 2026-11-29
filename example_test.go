@@ -6,12 +6,12 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/discordgox/discord.go"
-	"github.com/discordgox/discord.go/builders"
-	"github.com/discordgox/discord.go/cache"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox"
+	"github.com/discordgox/discordgox/builders"
+	"github.com/discordgox/discordgox/cache"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
 )
 
 func ExampleEmbedBuilder() {

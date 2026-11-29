@@ -3,10 +3,10 @@ package builders
 import (
 	"slices"
 
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
 )
 
 // AutoModRuleBuilder constructs and validates Discord Auto Moderation rule payloads.

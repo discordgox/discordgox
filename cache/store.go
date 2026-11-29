@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/discordgox/discord.go/metrics"
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/metrics"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 // CompositeKey identifies an entity scoped by a parent GuildID or ChannelID without string allocation.

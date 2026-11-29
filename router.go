@@ -12,10 +12,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/router"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/router"
+	"github.com/discordgox/discordgox/types"
 )
 
 var (

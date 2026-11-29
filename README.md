@@ -1,6 +1,6 @@
 # discord.go
 
-`discord.go` (`github.com/discordgox/discord.go`) is a modular Go 1.27+ library for Discord API v10, Gateway v10, HTTP Ed25519 Interactions, and Voice Gateway v8. The core module is pure Go (`CGO_ENABLED=0`) with two external runtime dependencies: `github.com/coder/websocket` and `github.com/klauspost/compress`.
+`discord.go` (`github.com/discordgox/discordgox`) is a modular Go 1.27+ library for Discord API v10, Gateway v10, HTTP Ed25519 Interactions, and Voice Gateway v8. The core module is pure Go (`CGO_ENABLED=0`) with two external runtime dependencies: `github.com/coder/websocket` and `github.com/klauspost/compress`.
 
 ## Requirements
 
@@ -18,8 +18,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/discordgox/discord.go"
-	"github.com/discordgox/discord.go/bitfield"
+	"github.com/discordgox/discordgox"
+	"github.com/discordgox/discordgox/bitfield"
 )
 
 func main() {

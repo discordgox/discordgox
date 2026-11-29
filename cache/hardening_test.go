@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 func TestScopeIndexPrunedOnLRUEviction(t *testing.T) {

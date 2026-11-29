@@ -3,8 +3,8 @@ package types
 import (
 	"encoding/json/jsontext"
 
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 // AuditLogEvent identifies the action recorded in a Discord Audit Log entry.

@@ -6,8 +6,8 @@ import (
 	jsonv2 "encoding/json/v2"
 	"time"
 
-	"github.com/discordgox/discord.go/cache"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/cache"
+	"github.com/discordgox/discordgox/types"
 )
 
 // v10BeforeSnapshots holds cached pre-mutation state for Gateway dispatch events.

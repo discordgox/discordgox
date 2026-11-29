@@ -12,7 +12,7 @@ import (
 	"io"
 
 	"github.com/coder/websocket"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/types"
 	"github.com/klauspost/compress/zstd"
 )
 

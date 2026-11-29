@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
 )
 
 // ComponentBuilder is implemented by every v1, Modal, and Components v2 builder.

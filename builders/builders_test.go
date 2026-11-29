@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/formatters"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/formatters"
+	"github.com/discordgox/discordgox/types"
 )
 
 func TestEmbedBuilderValidationAndClone(t *testing.T) {

@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/types"
 )
 
 var (

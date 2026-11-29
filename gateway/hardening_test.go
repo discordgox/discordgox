@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/types"
 )
 
 func TestShardCloseBeforeConnect(t *testing.T) {

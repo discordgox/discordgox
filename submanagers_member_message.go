@@ -5,10 +5,10 @@ import (
 	"iter"
 	"slices"
 
-	"github.com/discordgox/discord.go/cache"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/cache"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/types"
 )
 
 // Roles returns a MemberRoleManager for this guild member.

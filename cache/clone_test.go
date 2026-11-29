@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
 )
 
 func TestMemoryStoreCloneFuncIsolatesMutations(t *testing.T) {

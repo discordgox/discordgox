@@ -5,7 +5,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"testing"
 
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/types"
 )
 
 func FuzzAnyComponentUnmarshal(f *testing.F) {

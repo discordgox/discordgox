@@ -27,13 +27,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/internal/specdiff"
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/internal/specdiff"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/types"
 )
 
-const modulePrefix = "github.com/discordgox/discord.go"
+const modulePrefix = "github.com/discordgox/discordgox"
 
 type rpcRequest struct {
 	JSONRPC string         `json:"jsonrpc"`

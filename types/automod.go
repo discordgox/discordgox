@@ -1,8 +1,8 @@
 package types
 
 import (
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 // AutoModTriggerType specifies what content/event triggers an AutoMod rule.

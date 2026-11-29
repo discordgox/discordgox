@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/discordgox/discord.go/router"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/router"
+	"github.com/discordgox/discordgox/types"
 )
 
 type panicOnReadBody struct{}

@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 func TestErrorCodeIsAndHelper(t *testing.T) {

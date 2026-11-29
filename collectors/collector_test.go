@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/discordgox/discord.go/collectors"
+	"github.com/discordgox/discordgox/collectors"
 )
 
 func TestCollectorMaxAndEvents(t *testing.T) {

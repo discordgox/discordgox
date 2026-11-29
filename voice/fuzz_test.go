@@ -5,7 +5,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/discordgox/discord.go/voice"
+	"github.com/discordgox/discordgox/voice"
 )
 
 func FuzzParseIPDiscoveryPacket(f *testing.F) {

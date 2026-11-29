@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 // ScopedStore is an optional extension of Store for backends that support

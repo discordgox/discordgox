@@ -5,7 +5,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"testing"
 
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 func FuzzSnowflakeParseAndJSON(f *testing.F) {

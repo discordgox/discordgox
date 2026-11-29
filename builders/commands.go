@@ -5,9 +5,9 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/types"
 )
 
 // OptionBuilder builds a typed Discord Slash Command option.

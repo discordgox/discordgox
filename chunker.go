@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/types"
 )
 
 // MemberChunkRequest configures a Gateway Opcode 8 guild member chunking request.

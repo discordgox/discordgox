@@ -5,7 +5,7 @@ import (
 	"encoding/hex"
 	"testing"
 
-	"github.com/discordgox/discord.go/router"
+	"github.com/discordgox/discordgox/router"
 )
 
 func FuzzPatternCompileAndMatch(f *testing.F) {

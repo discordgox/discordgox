@@ -7,7 +7,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 const (

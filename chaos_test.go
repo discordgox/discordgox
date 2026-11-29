@@ -21,22 +21,22 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/discordgox/discord.go"
-	"github.com/discordgox/discord.go/bitfield"
-	"github.com/discordgox/discord.go/cache"
-	"github.com/discordgox/discord.go/collectors"
-	"github.com/discordgox/discord.go/option"
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
-	"github.com/discordgox/discord.go/voice"
+	"github.com/discordgox/discordgox"
+	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/cache"
+	"github.com/discordgox/discordgox/collectors"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
+	"github.com/discordgox/discordgox/voice"
 	"github.com/klauspost/compress/zstd"
 )
 
-const modulePrefix = "github.com/discordgox/discord.go"
+const modulePrefix = "github.com/discordgox/discordgox"
 
 // assertNoLibraryGoroutineLeaks polls runtime.Stack until all non-test goroutines
-// originating from github.com/discordgox/discord.go have terminated, or fails after 2s.
+// originating from github.com/discordgox/discordgox have terminated, or fails after 2s.
 func assertNoLibraryGoroutineLeaks(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)

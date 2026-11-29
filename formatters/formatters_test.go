@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/discordgox/discord.go/snowflake"
+	"github.com/discordgox/discordgox/snowflake"
 )
 
 func TestMarkdownAndMentions(t *testing.T) {

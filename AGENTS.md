@@ -1,6 +1,6 @@
 # `discord.go` Workspace Rules (`AGENTS.md`)
 
-These rules apply across the entire `github.com/discordgox/discord.go` repository.
+These rules apply across the entire `github.com/discordgox/discordgox` repository.
 
 ## 1. Architectural Invariants & Package DAG
 

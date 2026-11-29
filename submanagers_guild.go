@@ -4,11 +4,11 @@ import (
 	"context"
 	"iter"
 
-	"github.com/discordgox/discord.go/builders"
-	"github.com/discordgox/discord.go/cache"
-	"github.com/discordgox/discord.go/rest"
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/builders"
+	"github.com/discordgox/discordgox/cache"
+	"github.com/discordgox/discordgox/rest"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
 )
 
 func cacheMemberSnapshot(ctx context.Context, c *Client, guildID snowflake.ID, data *types.MemberData) *Member {

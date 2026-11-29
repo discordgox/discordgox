@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/voice"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/voice"
 )
 
 func TestIPDiscoveryAndULEB128(t *testing.T) {

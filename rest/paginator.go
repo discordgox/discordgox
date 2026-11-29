@@ -4,8 +4,8 @@ import (
 	"context"
 	"iter"
 
-	"github.com/discordgox/discord.go/snowflake"
-	"github.com/discordgox/discord.go/types"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
 )
 
 func paginateCursor[T any](
