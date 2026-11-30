@@ -36,14 +36,17 @@ r.MustButton("ticket:{action}:{id}", func(c *discord.InteractionContext) error {
 	action := c.Params.Value("action")
 	ticketID, ok := c.Params.Int("id")
 	if !ok {
-		return c.ReplyContent(c.Context(), "Invalid ticket ID.", true)
+		_, err := c.ReplyContent(c.Context(), "Invalid ticket ID.", true)
+		return err
 	}
-	return c.ReplyContent(c.Context(), fmt.Sprintf("Action %s on #%d", action, ticketID), true)
+	_, err := c.ReplyContent(c.Context(), fmt.Sprintf("Action %s on #%d", action, ticketID), true)
+	return err
 })
 
 r.MustSelectMenu("role:pick", func(c *discord.InteractionContext) error {
 	values := c.Values()
-	return c.ReplyContent(c.Context(), "Picked: "+strings.Join(values, ", "), true)
+	_, err := c.ReplyContent(c.Context(), "Picked: "+strings.Join(values, ", "), true)
+	return err
 })
 ```
 
@@ -105,6 +108,7 @@ r.MustModal("feedback:submit:{topic}", func(c *discord.InteractionContext) error
 	title, _ := c.ModalValue("summary")
 	details, _ := c.ModalValue("details")
 	// Multi-select or file upload modal fields use c.ModalValues("field_id")
-	return c.ReplyContent(c.Context(), fmt.Sprintf("[%s] %s\n%s", c.Params.Value("topic"), title, details), true)
+	_, err := c.ReplyContent(c.Context(), fmt.Sprintf("[%s] %s\n%s", c.Params.Value("topic"), title, details), true)
+	return err
 })
 ```

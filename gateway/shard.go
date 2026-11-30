@@ -563,8 +563,8 @@ func (s *Shard) runConnection(parentCtx context.Context) connResult {
 			Intents: s.config.Intents,
 			Properties: types.IdentifyProperties{
 				OS:      runtime.GOOS,
-				Browser: "discord.go",
-				Device:  "discord.go",
+				Browser: "discordgox",
+				Device:  "discordgox",
 			},
 			Shard: &[2]int{s.config.ShardID, s.config.ShardCount},
 		}

@@ -49,7 +49,7 @@ col := message.CollectComponents(ctx, collectors.Options[*discord.Interaction]{
 defer col.Stop()
 
 for inter := range col.All() {
-	_ = inter.ReplyContent(ctx, "Clicked: "+inter.CustomID(), true)
+	_, _ = inter.ReplyContent(ctx, "Clicked: "+inter.CustomID(), true)
 }
 
 fmt.Println("collector stopped:", col.EndReason()) // EndReasonMax, EndReasonTimeout, EndReasonIdleTimeout, EndReasonContext, EndReasonStopped

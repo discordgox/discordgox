@@ -22,7 +22,7 @@ import (
 )
 
 // DefaultUserAgent is the User-Agent header sent on REST requests unless overridden by WithUserAgent.
-const DefaultUserAgent = "DiscordBot (https://github.com/discordgox/discordgox, 1.0.0)"
+const DefaultUserAgent = "DiscordBot (https://github.com/discordgox/discordgox, 0.1.0)"
 
 // CustomAuth overrides the Client's default token for a single REST request.
 type CustomAuth struct {

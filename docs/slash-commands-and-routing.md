@@ -20,7 +20,8 @@ weatherCmd := builders.NewSlashCommand("weather", "Check city weather").
 r.MustCommand(weatherCmd, func(c *discord.InteractionContext) error {
 	city := c.Options().StringValue("city")
 	ephemeral := c.Options().BoolValue("ephemeral")
-	return c.ReplyContent(c.Context(), "Weather for "+city+": clear", ephemeral)
+	_, err := c.ReplyContent(c.Context(), "Weather for "+city+": clear", ephemeral)
+	return err
 })
 ```
 
@@ -56,7 +57,8 @@ r.AutocompleteOption("weather", "city", func(c *discord.InteractionContext) erro
 
 r.MustCommand(builders.NewUserContextCommand("User Info"), func(c *discord.InteractionContext) error {
 	targetID, _ := c.TargetID()
-	return c.ReplyContent(c.Context(), "Target user ID: "+targetID.String(), true)
+	_, err := c.ReplyContent(c.Context(), "Target user ID: "+targetID.String(), true)
+	return err
 })
 ```
 
@@ -88,7 +90,7 @@ r.Use(discord.CooldownMiddleware(3 * time.Second))
 r.Slash("ban", handleBan) // Add per-handler RequirePermissionsMiddleware inside or via dedicated sub-router
 r.OnError(func(c *discord.InteractionContext, err error) {
 	if errors.Is(err, discord.ErrCooldownActive) || errors.Is(err, discord.ErrMissingPermissions) {
-		_ = c.ReplyContent(c.Context(), err.Error(), true)
+		_, _ = c.ReplyContent(c.Context(), err.Error(), true)
 		return
 	}
 	client.Logger.Error("interaction error", "err", err)

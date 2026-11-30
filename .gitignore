@@ -8,6 +8,8 @@ testbot/
 bin/
 dist/
 .agents/
+AGENTS.md
+internal/mcp/
 *.test
 *.out
 coverage.txt

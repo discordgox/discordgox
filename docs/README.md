@@ -1,4 +1,4 @@
-# discord.go Documentation
+# discordgox Documentation
 
 Reference guides for `github.com/discordgox/discordgox` targeting Go 1.27+ and Discord API v10.
 

@@ -1,4 +1,4 @@
-// Package specdiff inspects the discord.go workspace using go/ast and compares
+// Package specdiff inspects the discordgox workspace using go/ast and compares
 // implemented REST v10 routes, client methods, Discord JSON error codes, and
 // Gateway v10 dispatch events against either an OpenAPI v10 JSON specification
 // or the built-in Discord API v10 reference catalog.
@@ -43,7 +43,7 @@ type Catalog struct {
 	GatewayEvents []string        `json:"gateway_events"`
 }
 
-// WorkspaceInventory contains the symbols extracted via AST from the discord.go repository.
+// WorkspaceInventory contains the symbols extracted via AST from the discordgox repository.
 type WorkspaceInventory struct {
 	RESTMethods       []string        `json:"rest_methods"`
 	RouteBuilders     []string        `json:"route_builders"`
@@ -70,7 +70,7 @@ type DiffReport struct {
 
 // ParseOpenAPISpec parses a Discord OpenAPI v10 JSON specification bytes into a Catalog.
 // OpenAPI path parameters like `/channels/{channel_id}/messages/{message_id}` are normalized
-// via rest.ParseRoute so they match discord.go's canonical bucket routes.
+// via rest.ParseRoute so they match discordgox's canonical bucket routes.
 func ParseOpenAPISpec(raw []byte) (*Catalog, error) {
 	var doc struct {
 		Paths map[string]map[string]any `json:"paths"`

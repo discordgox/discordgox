@@ -1,10 +1,10 @@
 # Getting Started
 
-This guide covers installing `discord.go`, choosing Gateway intents, configuring `discord.Client`, and handling shutdown signals.
+This guide covers installing `discordgox`, choosing Gateway intents, configuring `discord.Client`, and handling shutdown signals.
 
 ## Installation
 
-`discord.go` requires **Go 1.27 or newer** because it imports `encoding/json/v2`, `encoding/json/jsontext`, and `iter.Seq`/`iter.Seq2`.
+`discordgox` requires **Go 1.27 or newer** because it imports `encoding/json/v2`, `encoding/json/jsontext`, and `iter.Seq`/`iter.Seq2`.
 
 ```bash
 go get github.com/discordgox/discordgox

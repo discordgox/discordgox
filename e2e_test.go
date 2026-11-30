@@ -36,7 +36,7 @@ func TestE2ELiveDiscordLifecycle(t *testing.T) {
 	func() {
 		presence := builders.NewPresence().
 			SetStatus(types.PresenceStatusOnline).
-			AddActivities(builders.NewCustomStatus("discord.go v1.0.0 E2E")).
+			AddActivities(builders.NewCustomStatus("discordgox v0.1.0 E2E")).
 			Build()
 
 		client, err := discord.New(token,
@@ -97,9 +97,9 @@ func TestE2ELiveDiscordLifecycle(t *testing.T) {
 		}
 
 		msgPayload := builders.NewMessage().
-			SetContent("discord.go E2E smoke test").
+			SetContent("discordgox E2E smoke test").
 			AddEmbeds(builders.NewEmbed().
-				SetTitle("discord.go E2E").
+				SetTitle("discordgox E2E").
 				SetDescription("Automated live verification").
 				SetColor(0x000000))
 
@@ -109,7 +109,7 @@ func TestE2ELiveDiscordLifecycle(t *testing.T) {
 		}
 		defer func() { _ = sent.Delete(context.Background()) }()
 
-		if _, err := sent.EditContent(ctx, "discord.go E2E edited"); err != nil {
+		if _, err := sent.EditContent(ctx, "discordgox E2E edited"); err != nil {
 			t.Fatalf("EditContent: %v", err)
 		}
 		if err := sent.React(ctx, "👍"); err != nil {

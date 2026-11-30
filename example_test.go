@@ -113,12 +113,12 @@ func ExampleAutoModRuleBuilder() {
 func ExamplePresenceBuilder() {
 	presence := builders.NewPresence().
 		SetStatus(types.PresenceStatusOnline).
-		AddActivities(builders.NewPlayingActivity("discord.go v1.0.0")).
+		AddActivities(builders.NewPlayingActivity("discordgox v0.1.0")).
 		Build()
 
 	fmt.Println(presence.Status, len(presence.Activities), presence.Activities[0].Name)
 	// Output:
-	// online 1 discord.go v1.0.0
+	// online 1 discordgox v0.1.0
 }
 
 func ExampleAPIError() {

@@ -1,4 +1,4 @@
-// Package metrics defines zero-dependency observability interfaces for discord.go.
+// Package metrics defines zero-dependency observability interfaces for discordgox.
 // Applications can implement Recorder (or use Funcs) to export REST, Gateway, and Cache
 // telemetry to Prometheus, OpenTelemetry, statsd, or structured metrics pipelines.
 package metrics

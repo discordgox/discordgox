@@ -62,8 +62,8 @@ Check `entity.IsPartial()` or whether `ev.Message` is populated before reading f
 
 - By default (`WithSyncEvents(false)`), each event handler runs in its own goroutine with panic recovery so handlers blocking on `AwaitMessage` or `AwaitComponent` never stall the shard reader loop.
 - When channel ordering matters, enable `WithOrderedChannelEvents(workers)`:
-  - `WithOrderedChannelQueueSize(size)` sets the per-worker channel buffer (default 128).
-  - `WithOrderedChannelOverflow(policy)` selects what happens when a worker queue fills: `OrderedOverflowDrop` (default), `OrderedOverflowBlock`, or `OrderedOverflowAsync`.
+  - `WithOrderedChannelQueueSize(size)` sets the per-worker channel buffer (default 256).
+  - `WithOrderedChannelOverflow(policy)` selects what happens when a worker queue fills: `OrderedOverflowAsync` (default), `OrderedOverflowDrop`, or `OrderedOverflowBlock`.
 - `WithSyncEvents(true)` runs listeners inline on the reader goroutine (useful in deterministic unit tests, but never block on collectors inside sync handlers).
 - `WithPanicHandler(fn)` receives `(event, recoveredValue, stackTrace)` whenever an event listener panics.
 

@@ -36,6 +36,14 @@ All packages below live in the [discordgox](https://pkg.go.dev/github.com/discor
 - Go 1.27 or newer (uses `encoding/json/v2`, `encoding/json/jsontext`, and `iter.Seq` / `iter.Seq2`).
 - Pure Go builds (`CGO_ENABLED=0` works across the full core module).
 
+## Installation
+
+```bash
+go get github.com/discordgox/discordgox
+```
+
+The Go module path is `github.com/discordgox/discordgox` and the root package name is `discord`.
+
 ## Quick Start
 
 ```go
@@ -47,8 +55,9 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/discordgox/discordgox"
+	discord "github.com/discordgox/discordgox"
 	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/builders"
 )
 
 func main() {
@@ -61,9 +70,13 @@ func main() {
 	}
 
 	r := client.Router()
-	r.Slash("ping", func(c *discord.InteractionContext) error {
-		return c.ReplyContent(c.Context(), "Pong.", true)
-	})
+	r.MustCommand(
+		builders.NewSlashCommand("ping", "Reply with pong"),
+		func(c *discord.InteractionContext) error {
+			_, err := c.ReplyContent(c.Context(), "Pong.", true)
+			return err
+		},
+	)
 
 	discord.Once(client, func(ev *discord.ReadyEvent) {
 		_, _ = r.SmartSyncGlobal(context.Background(), ev.ApplicationID)
@@ -120,7 +133,7 @@ Read the guides in [docs/README.md](docs/README.md):
 
 ## Contributing
 
-Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request, and run `CGO_ENABLED=0 go vet ./...` and `go test -count=1 -race ./...`. See [AGENTS.md](AGENTS.md) for package layering and JSON compatibility rules.
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request, and run `CGO_ENABLED=0 go vet ./...` and `go test -count=1 -race ./...`. See [docs/architecture-and-production.md](docs/architecture-and-production.md) for package layering and JSON compatibility rules.
 
 ## Help
 

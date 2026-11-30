@@ -57,7 +57,4 @@ jobs:
         run: go test -run=^$ -bench=. -benchmem . ./cache/...
 
       - name: DAG & OpenAPI v10 specdiff verification
-        run: |
-          CGO_ENABLED=0 go run ./internal/mcp/cmd/discord-go-mcp --call=go_list_packages
-          CGO_ENABLED=0 go run ./internal/mcp/cmd/discord-go-mcp --call=discord_specdiff_routes
-          CGO_ENABLED=0 go run ./internal/mcp/cmd/discord-go-mcp --call=discord_specdiff_gateway_events
+        run: CGO_ENABLED=0 go test -v ./internal/specdiff
