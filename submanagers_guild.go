@@ -134,20 +134,29 @@ type GuildMemberManager struct {
 
 // Cache returns a cached guild member by user ID from Client.State.
 func (m GuildMemberManager) Cache(userID Snowflake) (*Member, bool) {
+	mem, ok, _ := m.CacheCtx(context.Background(), userID)
+	return mem, ok
+}
+
+// CacheCtx returns a cached guild member by user ID from Client.State using ctx.
+func (m GuildMemberManager) CacheCtx(ctx context.Context, userID Snowflake) (*Member, bool, error) {
 	if m.c == nil || m.c.State == nil || m.guildID == 0 {
-		return nil, false
+		return nil, false, nil
 	}
-	data, ok, err := m.c.State.Members.Get(context.Background(), cache.CompositeKey{
+	data, ok, err := m.c.State.Members.Get(ctx, cache.CompositeKey{
 		ScopeID:  m.guildID,
 		EntityID: userID,
 	})
-	if err != nil || !ok {
-		return nil, false
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		return nil, false, nil
 	}
 	if data.GuildID == 0 {
 		data.GuildID = m.guildID
 	}
-	return m.c.wrapMember(data, false), true
+	return m.c.wrapMember(data, false), true, nil
 }
 
 // CacheAll returns all cached members currently belonging to this guild.
@@ -254,17 +263,26 @@ type GuildRoleManager struct {
 
 // Cache returns a cached role belonging to this guild from Client.State.
 func (m GuildRoleManager) Cache(roleID Snowflake) (types.RoleData, bool) {
+	r, ok, _ := m.CacheCtx(context.Background(), roleID)
+	return r, ok
+}
+
+// CacheCtx returns a cached role belonging to this guild from Client.State using ctx.
+func (m GuildRoleManager) CacheCtx(ctx context.Context, roleID Snowflake) (types.RoleData, bool, error) {
 	if m.c == nil || m.c.State == nil || m.guildID == 0 {
-		return types.RoleData{}, false
+		return types.RoleData{}, false, nil
 	}
-	r, ok, err := m.c.State.Roles.Get(context.Background(), cache.CompositeKey{
+	r, ok, err := m.c.State.Roles.Get(ctx, cache.CompositeKey{
 		ScopeID:  m.guildID,
 		EntityID: roleID,
 	})
-	if err != nil || !ok {
-		return types.RoleData{}, false
+	if err != nil {
+		return types.RoleData{}, false, err
 	}
-	return r, true
+	if !ok {
+		return types.RoleData{}, false, nil
+	}
+	return r, true, nil
 }
 
 // CacheAll returns all cached roles belonging to this guild, falling back to cached GuildData.Roles if empty.
@@ -387,17 +405,26 @@ type GuildChannelManager struct {
 
 // Cache returns a cached channel belonging to this guild.
 func (m GuildChannelManager) Cache(channelID Snowflake) (*Channel, bool) {
+	ch, ok, _ := m.CacheCtx(context.Background(), channelID)
+	return ch, ok
+}
+
+// CacheCtx returns a cached channel belonging to this guild using ctx.
+func (m GuildChannelManager) CacheCtx(ctx context.Context, channelID Snowflake) (*Channel, bool, error) {
 	if m.c == nil || m.c.State == nil || m.guildID == 0 {
-		return nil, false
+		return nil, false, nil
 	}
-	ch, ok, err := m.c.State.Channels.Get(context.Background(), channelID)
-	if err != nil || !ok {
-		return nil, false
+	ch, ok, err := m.c.State.Channels.Get(ctx, channelID)
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		return nil, false, nil
 	}
 	if gid, has := ch.GuildID.Unwrap(); !has || gid != m.guildID {
-		return nil, false
+		return nil, false, nil
 	}
-	return m.c.wrapChannel(ch, false), true
+	return m.c.wrapChannel(ch, false), true, nil
 }
 
 // CacheAll returns all cached channels belonging to this guild.
@@ -533,17 +560,26 @@ type GuildEmojiManager struct {
 
 // Cache returns a cached emoji belonging to this guild.
 func (m GuildEmojiManager) Cache(emojiID Snowflake) (types.EmojiData, bool) {
+	e, ok, _ := m.CacheCtx(context.Background(), emojiID)
+	return e, ok
+}
+
+// CacheCtx returns a cached emoji belonging to this guild using ctx.
+func (m GuildEmojiManager) CacheCtx(ctx context.Context, emojiID Snowflake) (types.EmojiData, bool, error) {
 	if m.c == nil || m.c.State == nil || m.guildID == 0 {
-		return types.EmojiData{}, false
+		return types.EmojiData{}, false, nil
 	}
-	e, ok, err := m.c.State.Emojis.Get(context.Background(), cache.CompositeKey{
+	e, ok, err := m.c.State.Emojis.Get(ctx, cache.CompositeKey{
 		ScopeID:  m.guildID,
 		EntityID: emojiID,
 	})
-	if err != nil || !ok {
-		return types.EmojiData{}, false
+	if err != nil {
+		return types.EmojiData{}, false, err
 	}
-	return e, true
+	if !ok {
+		return types.EmojiData{}, false, nil
+	}
+	return e, true, nil
 }
 
 // CacheAll returns all cached emojis belonging to this guild.
@@ -738,17 +774,26 @@ type GuildScheduledEventManager struct {
 
 // Cache returns a cached scheduled event belonging to this guild from Client.State.
 func (m GuildScheduledEventManager) Cache(eventID Snowflake) (types.GuildScheduledEventData, bool) {
+	ev, ok, _ := m.CacheCtx(context.Background(), eventID)
+	return ev, ok
+}
+
+// CacheCtx returns a cached scheduled event belonging to this guild from Client.State using ctx.
+func (m GuildScheduledEventManager) CacheCtx(ctx context.Context, eventID Snowflake) (types.GuildScheduledEventData, bool, error) {
 	if m.c == nil || m.c.State == nil || m.guildID == 0 {
-		return types.GuildScheduledEventData{}, false
+		return types.GuildScheduledEventData{}, false, nil
 	}
-	ev, ok, err := m.c.State.ScheduledEvents.Get(context.Background(), cache.CompositeKey{
+	ev, ok, err := m.c.State.ScheduledEvents.Get(ctx, cache.CompositeKey{
 		ScopeID:  m.guildID,
 		EntityID: eventID,
 	})
-	if err != nil || !ok {
-		return types.GuildScheduledEventData{}, false
+	if err != nil {
+		return types.GuildScheduledEventData{}, false, err
 	}
-	return ev, true
+	if !ok {
+		return types.GuildScheduledEventData{}, false, nil
+	}
+	return ev, true, nil
 }
 
 // CacheAll returns all cached scheduled events belonging to this guild.
@@ -856,17 +901,26 @@ type GuildSoundboardManager struct {
 
 // Cache returns a cached soundboard sound belonging to this guild from Client.State.
 func (m GuildSoundboardManager) Cache(soundID Snowflake) (types.SoundboardSoundData, bool) {
+	s, ok, _ := m.CacheCtx(context.Background(), soundID)
+	return s, ok
+}
+
+// CacheCtx returns a cached soundboard sound belonging to this guild from Client.State using ctx.
+func (m GuildSoundboardManager) CacheCtx(ctx context.Context, soundID Snowflake) (types.SoundboardSoundData, bool, error) {
 	if m.c == nil || m.c.State == nil || m.guildID == 0 {
-		return types.SoundboardSoundData{}, false
+		return types.SoundboardSoundData{}, false, nil
 	}
-	s, ok, err := m.c.State.SoundboardSounds.Get(context.Background(), cache.CompositeKey{
+	s, ok, err := m.c.State.SoundboardSounds.Get(ctx, cache.CompositeKey{
 		ScopeID:  m.guildID,
 		EntityID: soundID,
 	})
-	if err != nil || !ok {
-		return types.SoundboardSoundData{}, false
+	if err != nil {
+		return types.SoundboardSoundData{}, false, err
 	}
-	return s, true
+	if !ok {
+		return types.SoundboardSoundData{}, false, nil
+	}
+	return s, true, nil
 }
 
 // CacheAll returns all cached soundboard sounds belonging to this guild.

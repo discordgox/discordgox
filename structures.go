@@ -76,10 +76,17 @@ func (u *User) BannerURL(opts *CDNOptions) string {
 // Latest returns the current cached snapshot of this user from Client.State.
 // The receiver's Data field remains an immutable event/fetch-time snapshot.
 func (u *User) Latest() (*User, bool) {
+	latest, ok, _ := u.LatestCtx(context.Background())
+	return latest, ok
+}
+
+// LatestCtx returns the current cached snapshot of this user from Client.State using ctx.
+// The receiver's Data field remains an immutable event/fetch-time snapshot.
+func (u *User) LatestCtx(ctx context.Context) (*User, bool, error) {
 	if u == nil || u.Client == nil || u.Client.Users == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	return u.Client.Users.Cache(u.Data.ID)
+	return u.Client.Users.CacheCtx(ctx, u.Data.ID)
 }
 
 // Fetch refreshes this user from Discord REST and updates the local cache.
@@ -174,10 +181,17 @@ func (g *Guild) SplashURL(opts *CDNOptions) string {
 // Latest returns the current cached snapshot of this guild from Client.State.
 // The receiver's Data field remains an immutable event/fetch-time snapshot.
 func (g *Guild) Latest() (*Guild, bool) {
+	latest, ok, _ := g.LatestCtx(context.Background())
+	return latest, ok
+}
+
+// LatestCtx returns the current cached snapshot of this guild from Client.State using ctx.
+// The receiver's Data field remains an immutable event/fetch-time snapshot.
+func (g *Guild) LatestCtx(ctx context.Context) (*Guild, bool, error) {
 	if g == nil || g.Client == nil || g.Client.Guilds == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	return g.Client.Guilds.Cache(g.Data.ID)
+	return g.Client.Guilds.CacheCtx(ctx, g.Data.ID)
 }
 
 // Fetch refreshes this guild from Discord REST and updates the local cache.
@@ -357,17 +371,27 @@ func (m *Member) Permissions(ctx context.Context) (Permissions, error) {
 // Latest returns the current cached snapshot of this member from Client.State.
 // The receiver's Data field remains an immutable event/fetch-time snapshot.
 func (m *Member) Latest() (*Member, bool) {
+	latest, ok, _ := m.LatestCtx(context.Background())
+	return latest, ok
+}
+
+// LatestCtx returns the current cached snapshot of this member from Client.State using ctx.
+// The receiver's Data field remains an immutable event/fetch-time snapshot.
+func (m *Member) LatestCtx(ctx context.Context) (*Member, bool, error) {
 	if m == nil || m.Client == nil || m.Client.State == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	data, ok, err := m.Client.State.Members.Get(context.Background(), cache.CompositeKey{
+	data, ok, err := m.Client.State.Members.Get(ctx, cache.CompositeKey{
 		ScopeID:  m.GuildID(),
 		EntityID: m.UserID(),
 	})
-	if err != nil || !ok {
-		return nil, false
+	if err != nil {
+		return nil, false, err
 	}
-	return m.Client.wrapMember(data, false), true
+	if !ok {
+		return nil, false, nil
+	}
+	return m.Client.wrapMember(data, false), true, nil
 }
 
 // Fetch retrieves fresh member state from Discord REST and updates Client.State.
@@ -589,10 +613,17 @@ func (ch *Channel) TriggerTyping(ctx context.Context, opts ...rest.RequestOption
 // Latest returns the current cached snapshot of this channel from Client.State.
 // The receiver's Data field remains an immutable event/fetch-time snapshot.
 func (ch *Channel) Latest() (*Channel, bool) {
+	latest, ok, _ := ch.LatestCtx(context.Background())
+	return latest, ok
+}
+
+// LatestCtx returns the current cached snapshot of this channel from Client.State using ctx.
+// The receiver's Data field remains an immutable event/fetch-time snapshot.
+func (ch *Channel) LatestCtx(ctx context.Context) (*Channel, bool, error) {
 	if ch == nil || ch.Client == nil || ch.Client.Channels == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	return ch.Client.Channels.Cache(ch.Data.ID)
+	return ch.Client.Channels.CacheCtx(ctx, ch.Data.ID)
 }
 
 // BulkDelete deletes 2-100 messages younger than 14 days in bulk.
@@ -858,10 +889,17 @@ func (m *Message) Guild(ctx context.Context) (*Guild, error) {
 // Latest returns the current cached snapshot of this message from Client.State.
 // The receiver's Data field remains an immutable event/fetch-time snapshot.
 func (m *Message) Latest() (*Message, bool) {
+	latest, ok, _ := m.LatestCtx(context.Background())
+	return latest, ok
+}
+
+// LatestCtx returns the current cached snapshot of this message from Client.State using ctx.
+// The receiver's Data field remains an immutable event/fetch-time snapshot.
+func (m *Message) LatestCtx(ctx context.Context) (*Message, bool, error) {
 	if m == nil || m.Client == nil || m.Client.Messages == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	return m.Client.Messages.Cache(m.Data.ChannelID, m.Data.ID)
+	return m.Client.Messages.CacheCtx(ctx, m.Data.ChannelID, m.Data.ID)
 }
 
 // Fetch refreshes this message from Discord REST and updates the local cache.

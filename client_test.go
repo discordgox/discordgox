@@ -18,6 +18,7 @@ import (
 	"github.com/discordgox/discordgox"
 	"github.com/discordgox/discordgox/bitfield"
 	"github.com/discordgox/discordgox/builders"
+	"github.com/discordgox/discordgox/cache"
 	"github.com/discordgox/discordgox/collectors"
 	"github.com/discordgox/discordgox/metrics"
 	"github.com/discordgox/discordgox/option"
@@ -995,5 +996,106 @@ func TestMetricsRecorderIntegration(t *testing.T) {
 	}
 	if cacheHits.Load() < 1 || cacheMisses.Load() < 1 {
 		t.Fatalf("expected >= 1 cache hit and miss, got hits=%d misses=%d", cacheHits.Load(), cacheMisses.Load())
+	}
+}
+
+type failingCacheStore[K comparable, V any] struct {
+	err error
+}
+
+func (f failingCacheStore[K, V]) Get(ctx context.Context, _ K) (V, bool, error) {
+	var zero V
+	if err := ctx.Err(); err != nil {
+		return zero, false, err
+	}
+	return zero, false, f.err
+}
+
+func (f failingCacheStore[K, V]) Set(context.Context, K, V) error              { return f.err }
+func (f failingCacheStore[K, V]) Delete(context.Context, K) error              { return f.err }
+func (f failingCacheStore[K, V]) Clear(context.Context) error                  { return f.err }
+func (f failingCacheStore[K, V]) Len(context.Context) (int, error)             { return 0, f.err }
+func (f failingCacheStore[K, V]) Range(context.Context, func(K, V) bool) error { return f.err }
+func (f failingCacheStore[K, V]) Sweep(context.Context, func(K, V, time.Time) bool) (int, error) {
+	return 0, f.err
+}
+
+func TestCacheCtxAndLatestCtxPropagateErrors(t *testing.T) {
+	t.Parallel()
+
+	errStoreDown := errors.New("backing store unreachable")
+	cfg := cache.Config{
+		Guilds:   cache.EntityConfig[snowflake.ID, types.GuildData]{Store: failingCacheStore[snowflake.ID, types.GuildData]{err: errStoreDown}},
+		Channels: cache.EntityConfig[snowflake.ID, types.ChannelData]{Store: failingCacheStore[snowflake.ID, types.ChannelData]{err: errStoreDown}},
+		Users:    cache.EntityConfig[snowflake.ID, types.UserData]{Store: failingCacheStore[snowflake.ID, types.UserData]{err: errStoreDown}},
+		Members:  cache.EntityConfig[cache.CompositeKey, types.MemberData]{Store: failingCacheStore[cache.CompositeKey, types.MemberData]{err: errStoreDown}},
+		Roles:    cache.EntityConfig[cache.CompositeKey, types.RoleData]{Store: failingCacheStore[cache.CompositeKey, types.RoleData]{err: errStoreDown}},
+		Messages: cache.EntityConfig[cache.CompositeKey, types.MessageData]{Store: failingCacheStore[cache.CompositeKey, types.MessageData]{err: errStoreDown}},
+	}
+
+	client, err := discord.New("Bot token", discord.WithCacheConfig(cfg))
+	if err != nil {
+		t.Fatalf("discord.New: %v", err)
+	}
+
+	ctx := context.Background()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	if _, ok := client.Guilds.Cache(1); ok {
+		t.Fatal("Guilds.Cache should return false on store error")
+	}
+	if _, ok, err := client.Guilds.CacheCtx(ctx, 1); ok || !errors.Is(err, errStoreDown) {
+		t.Fatalf("Guilds.CacheCtx = (%v, %v), want errStoreDown", ok, err)
+	}
+	if _, _, err := client.Guilds.CacheCtx(canceledCtx, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Guilds.CacheCtx(canceled) err = %v, want context.Canceled", err)
+	}
+	if _, ok, err := client.Channels.CacheCtx(ctx, 2); ok || !errors.Is(err, errStoreDown) {
+		t.Fatalf("Channels.CacheCtx = (%v, %v), want errStoreDown", ok, err)
+	}
+	if _, ok, err := client.Users.CacheCtx(ctx, 3); ok || !errors.Is(err, errStoreDown) {
+		t.Fatalf("Users.CacheCtx = (%v, %v), want errStoreDown", ok, err)
+	}
+	if _, ok, err := client.Messages.CacheCtx(ctx, 2, 4); ok || !errors.Is(err, errStoreDown) {
+		t.Fatalf("Messages.CacheCtx = (%v, %v), want errStoreDown", ok, err)
+	}
+
+	guild := &discord.Guild{Client: client, Data: types.GuildData{ID: 1}}
+	channel := &discord.Channel{Client: client, Data: types.ChannelData{ID: 2}}
+	user := &discord.User{Client: client, Data: types.UserData{ID: 3}}
+	member := &discord.Member{Client: client, Data: types.MemberData{GuildID: 1, User: &types.UserData{ID: 3}}}
+	message := &discord.Message{Client: client, Data: types.MessageData{ID: 4, ChannelID: 2}}
+
+	if _, ok := member.Latest(); ok {
+		t.Fatal("Member.Latest should return false on store error")
+	}
+	if _, ok, err := guild.LatestCtx(ctx); ok || !errors.Is(err, errStoreDown) {
+		t.Fatalf("Guild.LatestCtx = (%v, %v), want errStoreDown", ok, err)
+	}
+	if _, ok, err := channel.LatestCtx(ctx); ok || !errors.Is(err, errStoreDown) {
+		t.Fatalf("Channel.LatestCtx = (%v, %v), want errStoreDown", ok, err)
+	}
+	if _, ok, err := user.LatestCtx(ctx); ok || !errors.Is(err, errStoreDown) {
+		t.Fatalf("User.LatestCtx = (%v, %v), want errStoreDown", ok, err)
+	}
+	if _, ok, err := member.LatestCtx(ctx); ok || !errors.Is(err, errStoreDown) {
+		t.Fatalf("Member.LatestCtx = (%v, %v), want errStoreDown", ok, err)
+	}
+	if _, ok, err := message.LatestCtx(ctx); ok || !errors.Is(err, errStoreDown) {
+		t.Fatalf("Message.LatestCtx = (%v, %v), want errStoreDown", ok, err)
+	}
+
+	if _, ok, err := guild.Members().CacheCtx(ctx, 3); ok || !errors.Is(err, errStoreDown) {
+		t.Fatalf("Guild.Members().CacheCtx = (%v, %v), want errStoreDown", ok, err)
+	}
+	if _, ok, err := guild.Roles().CacheCtx(ctx, 5); ok || !errors.Is(err, errStoreDown) {
+		t.Fatalf("Guild.Roles().CacheCtx = (%v, %v), want errStoreDown", ok, err)
+	}
+	if _, ok, err := channel.Messages().CacheCtx(ctx, 4); ok || !errors.Is(err, errStoreDown) {
+		t.Fatalf("Channel.Messages().CacheCtx = (%v, %v), want errStoreDown", ok, err)
+	}
+	if _, ok, err := message.Reactions().CacheCtx(ctx); ok || !errors.Is(err, errStoreDown) {
+		t.Fatalf("Message.Reactions().CacheCtx = (%v, %v), want errStoreDown", ok, err)
 	}
 }

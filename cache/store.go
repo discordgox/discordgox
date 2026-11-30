@@ -29,6 +29,13 @@ type Store[K comparable, V any] interface {
 	Range(ctx context.Context, fn func(key K, val V) bool) error
 }
 
+// EvictionHookable is an optional interface implemented by Store backends that
+// notify a wrapper (such as scopeIndexedStore) when a key is evicted by LRU,
+// TTL expiration, or RetainFilter.
+type EvictionHookable[K comparable] interface {
+	SetEvictHook(fn func(key K))
+}
+
 // Policy configures eviction, TTL, sharding, retention filtering, cloning, and telemetry for a Store.
 type Policy[K comparable, V any] struct {
 	Disabled     bool
@@ -77,6 +84,11 @@ func (NoopStore[K, V]) Sweep(context.Context, func(K, V, time.Time) bool) (int, 
 
 // Range does nothing and returns nil.
 func (NoopStore[K, V]) Range(context.Context, func(K, V) bool) error { return nil }
+
+// DeleteByScope does nothing and returns 0.
+func (NoopStore[K, V]) DeleteByScope(context.Context, snowflake.ID) (int, error) {
+	return 0, nil
+}
 
 type lruEntry[K comparable, V any] struct {
 	key       K
@@ -148,6 +160,12 @@ func NewMemoryStore[K comparable, V any](policy Policy[K, V]) *MemoryStore[K, V]
 func (m *MemoryStore[K, V]) shardFor(key K) *storeShard[K, V] {
 	h := hashKey(key)
 	return &m.shards[h&m.shardMask]
+}
+
+// SetEvictHook registers fn to be invoked whenever an entry is evicted.
+// Must be configured before concurrent use.
+func (m *MemoryStore[K, V]) SetEvictHook(fn func(K)) {
+	m.onEvict = fn
 }
 
 // Get returns the cached value for key and reports whether it existed and had not expired.

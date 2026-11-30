@@ -96,17 +96,26 @@ type MessageReactionManager struct {
 
 // Cache returns a copy of the message's cached ReactionData list, if cached.
 func (m MessageReactionManager) Cache() ([]types.ReactionData, bool) {
+	reactions, ok, _ := m.CacheCtx(context.Background())
+	return reactions, ok
+}
+
+// CacheCtx returns a copy of the message's cached ReactionData list using ctx and returns any store error.
+func (m MessageReactionManager) CacheCtx(ctx context.Context) ([]types.ReactionData, bool, error) {
 	if m.c == nil || m.c.State == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	msg, ok, err := m.c.State.Messages.Get(context.Background(), cache.CompositeKey{
+	msg, ok, err := m.c.State.Messages.Get(ctx, cache.CompositeKey{
 		ScopeID:  m.channelID,
 		EntityID: m.messageID,
 	})
-	if err != nil || !ok {
-		return nil, false
+	if err != nil {
+		return nil, false, err
 	}
-	return slices.Clone(msg.Reactions), true
+	if !ok {
+		return nil, false, nil
+	}
+	return slices.Clone(msg.Reactions), true, nil
 }
 
 // Add adds an emoji reaction as the bot user to this message.

@@ -18,14 +18,23 @@ type GuildManager struct {
 
 // Cache retrieves a guild from the local StateCache without performing a REST request.
 func (m *GuildManager) Cache(id Snowflake) (*Guild, bool) {
-	if m.c == nil || m.c.State == nil {
-		return nil, false
+	g, ok, _ := m.CacheCtx(context.Background(), id)
+	return g, ok
+}
+
+// CacheCtx retrieves a guild from the local StateCache using ctx and returns any store error.
+func (m *GuildManager) CacheCtx(ctx context.Context, id Snowflake) (*Guild, bool, error) {
+	if m == nil || m.c == nil || m.c.State == nil {
+		return nil, false, nil
 	}
-	g, ok, err := m.c.State.Guilds.Get(context.Background(), id)
-	if err != nil || !ok {
-		return nil, false
+	g, ok, err := m.c.State.Guilds.Get(ctx, id)
+	if err != nil {
+		return nil, false, err
 	}
-	return m.c.wrapGuild(g, false), true
+	if !ok {
+		return nil, false, nil
+	}
+	return m.c.wrapGuild(g, false), true, nil
 }
 
 // CacheAll returns a slice of all currently cached guilds.
@@ -72,14 +81,23 @@ type ChannelManager struct {
 
 // Cache retrieves a channel from the local StateCache without performing a REST request.
 func (m *ChannelManager) Cache(id Snowflake) (*Channel, bool) {
-	if m.c == nil || m.c.State == nil {
-		return nil, false
+	ch, ok, _ := m.CacheCtx(context.Background(), id)
+	return ch, ok
+}
+
+// CacheCtx retrieves a channel from the local StateCache using ctx and returns any store error.
+func (m *ChannelManager) CacheCtx(ctx context.Context, id Snowflake) (*Channel, bool, error) {
+	if m == nil || m.c == nil || m.c.State == nil {
+		return nil, false, nil
 	}
-	ch, ok, err := m.c.State.Channels.Get(context.Background(), id)
-	if err != nil || !ok {
-		return nil, false
+	ch, ok, err := m.c.State.Channels.Get(ctx, id)
+	if err != nil {
+		return nil, false, err
 	}
-	return m.c.wrapChannel(ch, false), true
+	if !ok {
+		return nil, false, nil
+	}
+	return m.c.wrapChannel(ch, false), true, nil
 }
 
 // CacheAll returns a slice of all currently cached channels.
@@ -126,14 +144,23 @@ type UserManager struct {
 
 // Cache retrieves a user from the local StateCache without performing a REST request.
 func (m *UserManager) Cache(id Snowflake) (*User, bool) {
-	if m.c == nil || m.c.State == nil {
-		return nil, false
+	u, ok, _ := m.CacheCtx(context.Background(), id)
+	return u, ok
+}
+
+// CacheCtx retrieves a user from the local StateCache using ctx and returns any store error.
+func (m *UserManager) CacheCtx(ctx context.Context, id Snowflake) (*User, bool, error) {
+	if m == nil || m.c == nil || m.c.State == nil {
+		return nil, false, nil
 	}
-	u, ok, err := m.c.State.Users.Get(context.Background(), id)
-	if err != nil || !ok {
-		return nil, false
+	u, ok, err := m.c.State.Users.Get(ctx, id)
+	if err != nil {
+		return nil, false, err
 	}
-	return m.c.wrapUser(u, false), true
+	if !ok {
+		return nil, false, nil
+	}
+	return m.c.wrapUser(u, false), true, nil
 }
 
 // CacheAll returns a slice of all currently cached users.
@@ -176,18 +203,27 @@ type MessageManager struct {
 
 // Cache retrieves a message from StateCache by (channelID, messageID).
 func (m *MessageManager) Cache(channelID, messageID Snowflake) (*Message, bool) {
-	if m.c == nil || m.c.State == nil {
-		return nil, false
+	msg, ok, _ := m.CacheCtx(context.Background(), channelID, messageID)
+	return msg, ok
+}
+
+// CacheCtx retrieves a message from StateCache by (channelID, messageID) using ctx and returns any store error.
+func (m *MessageManager) CacheCtx(ctx context.Context, channelID, messageID Snowflake) (*Message, bool, error) {
+	if m == nil || m.c == nil || m.c.State == nil {
+		return nil, false, nil
 	}
-	msg, ok, err := m.c.State.Messages.Get(context.Background(), cache.CompositeKey{
+	msg, ok, err := m.c.State.Messages.Get(ctx, cache.CompositeKey{
 		ScopeID:  channelID,
 		EntityID: messageID,
 	})
-	if err != nil || !ok {
-		return nil, false
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		return nil, false, nil
 	}
 	isPartial := msg.Author == nil || msg.Timestamp.IsZero()
-	return m.c.wrapMessage(msg, isPartial), true
+	return m.c.wrapMessage(msg, isPartial), true, nil
 }
 
 // Fetch retrieves a message from Discord REST and caches it.
