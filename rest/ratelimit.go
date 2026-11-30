@@ -58,9 +58,18 @@ type bucket struct {
 }
 
 type globalBucket struct {
-	mu        sync.Mutex
-	remaining int
-	resetAt   time.Time
+	mu         sync.Mutex
+	remaining  int
+	resetAt    time.Time
+	lastAccess time.Time
+	evicted    bool
+}
+
+// SweepStats reports counts of idle rate-limiter entries evicted by SweepAll.
+type SweepStats struct {
+	Hashes        int
+	Buckets       int
+	GlobalBuckets int
 }
 
 const maxParsedRetryAfter = 24 * time.Hour
@@ -374,27 +383,41 @@ func (r *RateLimiter) getGlobalBucket(authPartition string) *globalBucket {
 		return gb
 	}
 	gb = &globalBucket{
-		remaining: r.globalLimit,
+		remaining:  r.globalLimit,
+		lastAccess: time.Now(),
 	}
 	r.globalBuckets[authPartition] = gb
 	return gb
 }
 
 func (r *RateLimiter) setGlobalReset(authPartition string, resetAt time.Time) {
-	gb := r.getGlobalBucket(authPartition)
-	gb.mu.Lock()
-	defer gb.mu.Unlock()
-	if resetAt.After(gb.resetAt) {
-		gb.resetAt = resetAt
+	for {
+		gb := r.getGlobalBucket(authPartition)
+		gb.mu.Lock()
+		if gb.evicted {
+			gb.mu.Unlock()
+			continue
+		}
+		gb.lastAccess = time.Now()
+		if resetAt.After(gb.resetAt) {
+			gb.resetAt = resetAt
+		}
+		gb.remaining = 0
+		gb.mu.Unlock()
+		return
 	}
-	gb.remaining = 0
 }
 
 func (r *RateLimiter) waitAndConsumeGlobal(ctx context.Context, route Route, authPartition, safeURL string) error {
-	gb := r.getGlobalBucket(authPartition)
 	for {
+		gb := r.getGlobalBucket(authPartition)
 		gb.mu.Lock()
+		if gb.evicted {
+			gb.mu.Unlock()
+			continue
+		}
 		now := time.Now()
+		gb.lastAccess = now
 		if gb.resetAt.IsZero() || !now.Before(gb.resetAt) {
 			gb.resetAt = now.Add(time.Second)
 			gb.remaining = r.globalLimit
@@ -430,17 +453,26 @@ func (r *RateLimiter) waitAndConsumeGlobal(ctx context.Context, route Route, aut
 	}
 }
 
-// Sweep evicts idle cached route hashes and inactive buckets older than maxIdle.
+// Sweep evicts idle cached route hashes, route buckets, and custom global buckets older than maxIdle.
 func (r *RateLimiter) Sweep(maxIdle time.Duration) (sweptHashes, sweptBuckets int) {
-	cutoff := time.Now().Add(-maxIdle)
+	stats := r.SweepAll(maxIdle)
+	return stats.Hashes, stats.Buckets
+}
+
+// SweepAll evicts idle cached route hashes, inactive route buckets, and inactive
+// non-default global buckets older than maxIdle, returning per-category counts.
+func (r *RateLimiter) SweepAll(maxIdle time.Duration) SweepStats {
+	now := time.Now()
+	cutoff := now.Add(-maxIdle)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	var stats SweepStats
 	for k, h := range r.hashes {
 		if time.Unix(0, h.lastAccess.Load()).Before(cutoff) {
 			delete(r.hashes, k)
-			sweptHashes++
+			stats.Hashes++
 		}
 	}
 
@@ -449,17 +481,33 @@ func (r *RateLimiter) Sweep(maxIdle time.Duration) (sweptHashes, sweptBuckets in
 			continue
 		}
 		b.mu.Lock()
-		idle := b.lastAccess.Before(cutoff) && time.Now().After(b.resetAt)
+		idle := b.lastAccess.Before(cutoff) && now.After(b.resetAt)
 		if idle {
 			b.evicted = true
 		}
 		b.mu.Unlock()
 		if idle {
 			delete(r.buckets, k)
-			sweptBuckets++
+			stats.Buckets++
 		}
 	}
-	return sweptHashes, sweptBuckets
+
+	for k, gb := range r.globalBuckets {
+		if k == "default" || k == "anon" {
+			continue
+		}
+		gb.mu.Lock()
+		idle := gb.lastAccess.Before(cutoff) && now.After(gb.resetAt)
+		if idle {
+			gb.evicted = true
+		}
+		gb.mu.Unlock()
+		if idle {
+			delete(r.globalBuckets, k)
+			stats.GlobalBuckets++
+		}
+	}
+	return stats
 }
 
 func clampRetryAfter(secs float64) time.Duration {

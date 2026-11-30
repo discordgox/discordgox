@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,7 +33,7 @@ func TestParseRouteAndCDN(t *testing.T) {
 	}
 
 	rReact := RouteMessageReactionOwn(http.MethodPut, 100, 200, "🔥")
-	if rReact.BucketRoute != "/channels/:id/messages/:id/reactions/:reaction" {
+	if rReact.BucketRoute != "/channels/:id/messages/:id/reactions/:reaction/@me" {
 		t.Fatalf("unexpected reaction route: %+v", rReact)
 	}
 
@@ -301,4 +302,156 @@ func TestGlobalBucketsPartitionedPerAuth(t *testing.T) {
 	if gb := r.getGlobalBucket("b"); gb.remaining != 1 {
 		t.Fatalf("auth partition b affected by partition a: remaining=%d", gb.remaining)
 	}
+}
+
+func TestParseRouteReactionSeparation(t *testing.T) {
+	cases := []struct {
+		name      string
+		route     Route
+		wantRoute string
+	}{
+		{
+			name:      "delete emoji raw",
+			route:     ParseRoute(http.MethodDelete, "/channels/1/messages/2/reactions/%F0%9F%91%8D"),
+			wantRoute: "/channels/:id/messages/:id/reactions/:reaction",
+		},
+		{
+			name:      "delete own raw",
+			route:     ParseRoute(http.MethodDelete, "/channels/1/messages/2/reactions/%F0%9F%91%8D/@me"),
+			wantRoute: "/channels/:id/messages/:id/reactions/:reaction/@me",
+		},
+		{
+			name:      "delete user raw",
+			route:     ParseRoute(http.MethodDelete, "/channels/1/messages/2/reactions/%F0%9F%91%8D/3"),
+			wantRoute: "/channels/:id/messages/:id/reactions/:reaction/:id",
+		},
+		{
+			name:      "delete all",
+			route:     RouteMessageReactionsAll(1, 2),
+			wantRoute: "/channels/:id/messages/:id/reactions",
+		},
+		{
+			name:      "custom emoji for emoji",
+			route:     RouteMessageReactionsForEmoji(http.MethodDelete, 1, 2, "custom:12345"),
+			wantRoute: "/channels/:id/messages/:id/reactions/:reaction",
+		},
+		{
+			name:      "custom emoji own",
+			route:     RouteMessageReactionOwn(http.MethodDelete, 1, 2, "custom:12345"),
+			wantRoute: "/channels/:id/messages/:id/reactions/:reaction/@me",
+		},
+		{
+			name:      "custom emoji user",
+			route:     RouteMessageReactionUser(http.MethodDelete, 1, 2, "custom:12345", 99),
+			wantRoute: "/channels/:id/messages/:id/reactions/:reaction/:id",
+		},
+	}
+
+	for _, tc := range cases {
+		if tc.route.BucketRoute != tc.wantRoute {
+			t.Errorf("%s: BucketRoute = %q, want %q", tc.name, tc.route.BucketRoute, tc.wantRoute)
+		}
+	}
+}
+
+func TestRateLimiterSweepGlobalBuckets(t *testing.T) {
+	rl := NewRateLimiter(50, 0)
+	route := RouteChannelMessages(http.MethodGet, 123)
+
+	// Built-in partitions must never be evicted, even when idle.
+	for _, part := range []string{"default", "anon"} {
+		lease, err := rl.Acquire(context.Background(), route, part, "http://example")
+		if err != nil {
+			t.Fatalf("Acquire(%s): %v", part, err)
+		}
+		lease.Release(nil, http.StatusOK, 0, false)
+	}
+
+	const customCount = 1000
+	for i := range customCount {
+		part := "custom:tok-" + strconv.Itoa(i)
+		lease, err := rl.Acquire(context.Background(), route, part, "http://example")
+		if err != nil {
+			t.Fatalf("Acquire(%s): %v", part, err)
+		}
+		lease.Release(nil, http.StatusOK, 0, false)
+	}
+
+	// Custom partition with a future global reset must stay retained across SweepAll.
+	rl.setGlobalReset("custom:active-reset", time.Now().Add(10*time.Second))
+
+	// While the 1s global window from Acquire is still active, SweepAll preserves all entries.
+	time.Sleep(25 * time.Millisecond)
+	if early := rl.SweepAll(10 * time.Millisecond); early.GlobalBuckets != 0 {
+		t.Fatalf("early SweepAll GlobalBuckets = %d, want 0 before resetAt expires", early.GlobalBuckets)
+	}
+
+	// Once the 1s global window expires and maxIdle passes, all 1,000 idle custom
+	// partitions are evicted while default, anon, and active-reset remain.
+	time.Sleep(1050 * time.Millisecond)
+	stats := rl.SweepAll(500 * time.Millisecond)
+	if stats.GlobalBuckets != customCount {
+		t.Fatalf("SweepAll GlobalBuckets = %d, want %d", stats.GlobalBuckets, customCount)
+	}
+
+	rl.mu.RLock()
+	remaining := len(rl.globalBuckets)
+	_, hasDefault := rl.globalBuckets["default"]
+	_, hasAnon := rl.globalBuckets["anon"]
+	_, hasActive := rl.globalBuckets["custom:active-reset"]
+	rl.mu.RUnlock()
+
+	if remaining != 3 || !hasDefault || !hasAnon || !hasActive {
+		t.Fatalf("retained globalBuckets = %d (default=%v, anon=%v, active=%v), want 3 (all true)", remaining, hasDefault, hasAnon, hasActive)
+	}
+
+	stats2 := rl.SweepAll(500 * time.Millisecond)
+	if stats2.GlobalBuckets != 0 {
+		t.Fatalf("second SweepAll GlobalBuckets = %d, want 0", stats2.GlobalBuckets)
+	}
+}
+
+func TestRateLimiterGlobalBucketConcurrentSweep(t *testing.T) {
+	rl := NewRateLimiter(100, 0)
+	route := RouteChannelMessages(http.MethodGet, 456)
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 60 {
+				part := "custom:w" + strconv.Itoa(worker) + "-" + strconv.Itoa(i%10)
+				lease, err := rl.Acquire(context.Background(), route, part, "http://example")
+				if err != nil {
+					t.Errorf("Acquire(%s): %v", part, err)
+					return
+				}
+				if i%15 == 0 {
+					rl.setGlobalReset(part, time.Now().Add(time.Millisecond))
+				}
+				lease.Release(nil, http.StatusOK, 0, false)
+			}
+		}(g)
+	}
+
+	stopSweep := make(chan struct{})
+	var sweepWG sync.WaitGroup
+	sweepWG.Add(1)
+	go func() {
+		defer sweepWG.Done()
+		for {
+			select {
+			case <-stopSweep:
+				return
+			default:
+				rl.SweepAll(time.Millisecond)
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(stopSweep)
+	sweepWG.Wait()
 }
