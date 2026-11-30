@@ -800,6 +800,337 @@ func mustJSONVoice(t *testing.T, v any) []byte {
 	return b
 }
 
+type mockIntegVoiceServer struct {
+	wsURL   string
+	opusCh  chan []byte
+	identCh chan voice.IdentifyData
+	closeFn func()
+}
+
+func startMockIntegVoiceServer(t *testing.T, ssrc uint32) *mockIntegVoiceServer {
+	t.Helper()
+
+	udpSrv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	secretKey := make([]byte, 32)
+	if _, err := rand.Read(secretKey); err != nil {
+		t.Fatal(err)
+	}
+	srvCipher, err := voice.NewAES256GCMRTPCipher(secretKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opusCh := make(chan []byte, 8)
+	identCh := make(chan voice.IdentifyData, 8)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := udpSrv.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			pkt := buf[:n]
+			if n == voice.IPDiscoveryPacketSize && binary.BigEndian.Uint16(pkt[0:2]) == 1 {
+				var resp [voice.IPDiscoveryPacketSize]byte
+				binary.BigEndian.PutUint16(resp[0:2], 2)
+				binary.BigEndian.PutUint16(resp[2:4], 70)
+				copy(resp[4:8], pkt[4:8])
+				copy(resp[8:72], addr.IP.String())
+				binary.BigEndian.PutUint16(resp[72:74], uint16(addr.Port))
+				_, _ = udpSrv.WriteToUDP(resp[:], addr)
+				continue
+			}
+			if n > 12 && (pkt[0]>>6) == 2 {
+				if opened, err := srvCipher.OpenRTP(pkt); err == nil {
+					select {
+					case opusCh <- opened.Payload:
+					default:
+					}
+				}
+			}
+		}
+	}()
+
+	udpPort := udpSrv.LocalAddr().(*net.UDPAddr).Port
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+
+		hello, _ := jsonv2.Marshal(map[string]any{"op": voice.OpHello, "d": map[string]any{"heartbeat_interval": 2000}})
+		_ = conn.Write(ctx, websocket.MessageText, hello)
+
+		for {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var pkt voice.VoicePacket
+			if err := jsonv2.Unmarshal(raw, &pkt); err != nil {
+				continue
+			}
+			switch pkt.Op {
+			case voice.OpHeartbeat:
+				ack, _ := jsonv2.Marshal(map[string]any{"op": voice.OpHeartbeatACK, "d": nil})
+				_ = conn.Write(ctx, websocket.MessageText, ack)
+			case voice.OpIdentify:
+				var id voice.IdentifyData
+				_ = jsonv2.Unmarshal(pkt.Data, &id)
+				select {
+				case identCh <- id:
+				default:
+				}
+				ready, _ := jsonv2.Marshal(map[string]any{
+					"op": voice.OpReady,
+					"d": map[string]any{
+						"ssrc":  ssrc,
+						"ip":    "127.0.0.1",
+						"port":  udpPort,
+						"modes": []string{string(voice.EncryptionAEADAES256GCMRTPSize)},
+					},
+				})
+				_ = conn.Write(ctx, websocket.MessageText, ready)
+			case voice.OpSelectProtocol:
+				sd, _ := jsonv2.Marshal(voice.VoicePacket{
+					Op: voice.OpSessionDescription,
+					Data: mustJSONVoice(t, voice.SessionDescriptionData{
+						Mode:      voice.EncryptionAEADAES256GCMRTPSize,
+						SecretKey: voice.SecretKey(secretKey),
+					}),
+				})
+				_ = conn.Write(ctx, websocket.MessageText, sd)
+			}
+		}
+	}))
+
+	s := &mockIntegVoiceServer{
+		wsURL:   "ws" + strings.TrimPrefix(wsSrv.URL, "http"),
+		opusCh:  opusCh,
+		identCh: identCh,
+		closeFn: func() {
+			wsSrv.Close()
+			_ = udpSrv.Close()
+		},
+	}
+	t.Cleanup(s.closeFn)
+	return s
+}
+
+func TestClientVoiceLifecycleMigrationMoveAndDisconnect(t *testing.T) {
+	voice1 := startMockIntegVoiceServer(t, 4444)
+	voice2 := startMockIntegVoiceServer(t, 5555)
+
+	const guildID snowflake.ID = 8801
+	const channel1 snowflake.ID = 8802
+	const channel2 snowflake.ID = 8803
+
+	gwSendCh := make(chan any, 32)
+	var seq atomic.Int64
+	var mainSrv *httptest.Server
+	mainSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v10/gateway/bot":
+			w.Header().Set("Content-Type", "application/json")
+			_ = jsonv2.MarshalWrite(w, map[string]any{
+				"url":    "ws" + strings.TrimPrefix(mainSrv.URL, "http") + "/gateway",
+				"shards": 1,
+				"session_start_limit": map[string]any{
+					"total": 1000, "remaining": 999, "reset_after": 10000, "max_concurrency": 1,
+				},
+			})
+		case "/gateway":
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+
+			var buf bytes.Buffer
+			zenc, _ := zstd.NewWriter(&buf)
+			defer zenc.Close()
+			gwSendCh <- map[string]any{"op": 10, "d": map[string]any{"heartbeat_interval": 2500}}
+
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+
+			go func() {
+				defer cancel()
+				for {
+					_, raw, err := conn.Read(ctx)
+					if err != nil {
+						return
+					}
+					var env struct {
+						Op types.GatewayOpcode `json:"op"`
+					}
+					_ = jsonv2.Unmarshal(raw, &env)
+					switch env.Op {
+					case types.GatewayOpHeartbeat:
+						gwSendCh <- map[string]any{"op": 11}
+					case types.GatewayOpIdentify:
+						s := seq.Add(1)
+						gwSendCh <- map[string]any{
+							"op": 0, "t": "READY", "s": s,
+							"d": map[string]any{
+								"v": 10, "guilds": []any{}, "session_id": "s1",
+								"resume_gateway_url": "ws://" + r.Host + "/gateway",
+								"user":               map[string]any{"id": "1001", "username": "bot", "discriminator": "0", "bot": true},
+							},
+						}
+					case types.GatewayOpVoiceStateUpdate:
+						s1 := seq.Add(1)
+						gwSendCh <- map[string]any{
+							"op": 0, "t": "VOICE_STATE_UPDATE", "s": s1,
+							"d": map[string]any{
+								"guild_id": guildID.String(), "channel_id": channel1.String(),
+								"user_id": "1001", "session_id": "v_sess_1",
+							},
+						}
+						s2 := seq.Add(1)
+						gwSendCh <- map[string]any{
+							"op": 0, "t": "VOICE_SERVER_UPDATE", "s": s2,
+							"d": map[string]any{
+								"token": "v_tok_1", "guild_id": guildID.String(), "endpoint": voice1.wsURL,
+							},
+						}
+					}
+				}
+			}()
+
+			for {
+				select {
+				case p := <-gwSendCh:
+					raw, _ := jsonv2.Marshal(p)
+					buf.Reset()
+					_, _ = zenc.Write(raw)
+					_ = zenc.Flush()
+					if err := conn.Write(ctx, websocket.MessageBinary, append([]byte(nil), buf.Bytes()...)); err != nil {
+						return
+					}
+				case <-ctx.Done():
+					return
+				}
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mainSrv.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+
+	client, err := discord.New("Bot token",
+		discord.WithIntents(bitfield.IntentGuilds|bitfield.IntentGuildVoiceStates),
+		discord.WithRESTOptions(rest.WithBaseURL(mainSrv.URL+"/api")),
+		discord.WithInitialJitterFunc(func(time.Duration) time.Duration { return 0 }),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = client.Close(context.Background()) }()
+
+	// 1. Initial join on voice1.
+	vc, err := client.JoinVoice(ctx, guildID, channel1)
+	if err != nil {
+		t.Fatalf("JoinVoice: %v", err)
+	}
+	<-voice1.identCh
+	if err := vc.SendOpus([]byte("before-move")); err != nil {
+		t.Fatalf("SendOpus(voice1): %v", err)
+	}
+	select {
+	case got := <-voice1.opusCh:
+		if string(got) != "before-move" {
+			t.Fatalf("voice1 opus = %q", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for voice1 opus")
+	}
+
+	// 2. Server migration: fake gateway sends second VOICE_SERVER_UPDATE pointing to voice2.
+	gwSendCh <- map[string]any{
+		"op": 0, "t": "VOICE_SERVER_UPDATE", "s": seq.Add(1),
+		"d": map[string]any{
+			"token": "v_tok_2", "guild_id": guildID.String(), "endpoint": voice2.wsURL,
+		},
+	}
+	select {
+	case id := <-voice2.identCh:
+		if id.Token != "v_tok_2" || id.SessionID != "v_sess_1" {
+			t.Fatalf("voice2 Identify = %+v", id)
+		}
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for voice2 Identify on server migration")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if vc.SendOpus([]byte("after-migrate")) == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	select {
+	case got := <-voice2.opusCh:
+		if string(got) != "after-migrate" {
+			t.Fatalf("voice2 opus = %q", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for voice2 opus")
+	}
+
+	// 3. Moderator move / session update: VOICE_STATE_UPDATE moves bot to channel2 with v_sess_2.
+	gwSendCh <- map[string]any{
+		"op": 0, "t": "VOICE_STATE_UPDATE", "s": seq.Add(1),
+		"d": map[string]any{
+			"guild_id": guildID.String(), "channel_id": channel2.String(),
+			"user_id": "1001", "session_id": "v_sess_2",
+		},
+	}
+	select {
+	case id := <-voice2.identCh:
+		if id.SessionID != "v_sess_2" {
+			t.Fatalf("voice2 Identify session = %q, want v_sess_2", id.SessionID)
+		}
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for voice2 Identify after channel move")
+	}
+	if vc.ChannelID() != channel2 || vc.SessionID() != "v_sess_2" {
+		t.Fatalf("vc state after move = (ch=%d, sess=%q)", vc.ChannelID(), vc.SessionID())
+	}
+
+	// 4. Bot kicked/disconnected from voice (channel_id: null) closes connection & removes it.
+	gwSendCh <- map[string]any{
+		"op": 0, "t": "VOICE_STATE_UPDATE", "s": seq.Add(1),
+		"d": map[string]any{
+			"guild_id": guildID.String(), "channel_id": nil,
+			"user_id": "1001", "session_id": "v_sess_2",
+		},
+	}
+	select {
+	case <-vc.Done():
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for vc.Done() on channel_id: null")
+	}
+	if _, ok := client.VoiceConnection(guildID); ok {
+		t.Fatal("expected VoiceConnection cleared after channel_id: null")
+	}
+
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("client.Close: %v", err)
+	}
+	assertNoLibraryGoroutineLeaks(t)
+}
+
 func signDiscordHTTP(req *http.Request, priv ed25519.PrivateKey, ts string, body []byte) {
 	msg := make([]byte, len(ts)+len(body))
 	copy(msg, ts)

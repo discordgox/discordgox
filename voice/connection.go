@@ -100,8 +100,16 @@ type Connection struct {
 	cfg    Config
 	logger *slog.Logger
 
-	status atomic.Uint32
-	seq    atomic.Int64
+	cfgMu     sync.RWMutex
+	endpoint  string
+	token     string
+	sessionID string
+	channelID snowflake.ID
+
+	status          atomic.Uint32
+	seq             atomic.Int64
+	forceFreshIdent atomic.Bool
+	migrateCh       chan struct{}
 
 	awaitingAck atomic.Bool
 
@@ -112,6 +120,9 @@ type Connection struct {
 	readyCh   chan struct{}
 	done      chan struct{}
 	doneOnce  sync.Once
+
+	sessMu     sync.Mutex
+	sessCancel context.CancelFunc
 
 	errMu    sync.RWMutex
 	fatalErr error
@@ -160,6 +171,11 @@ func NewConnection(cfg Config) *Connection {
 	return &Connection{
 		cfg:            cfg,
 		logger:         logger,
+		endpoint:       cfg.Endpoint,
+		token:          cfg.Token,
+		sessionID:      cfg.SessionID,
+		channelID:      cfg.ChannelID,
+		migrateCh:      make(chan struct{}, 1),
 		seq:            atomic.Int64{},
 		readyCh:        make(chan struct{}),
 		done:           make(chan struct{}),
@@ -167,6 +183,116 @@ func NewConnection(cfg Config) *Connection {
 		connectedUsers: make(map[snowflake.ID]struct{}),
 		packetsCh:      make(chan ReceivedAudio, cfg.PacketBuffer),
 		sendBuf:        make([]byte, 0, 1500),
+	}
+}
+
+// Endpoint returns the current Voice Gateway server endpoint.
+func (c *Connection) Endpoint() string {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	return c.endpoint
+}
+
+// ChannelID returns the current voice channel ID for this connection.
+func (c *Connection) ChannelID() snowflake.ID {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	return c.channelID
+}
+
+// SessionID returns the current voice session ID for this connection.
+func (c *Connection) SessionID() string {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	return c.sessionID
+}
+
+func (c *Connection) snapshotIdentifiers() (endpoint, token, sessionID string, channelID snowflake.ID) {
+	c.cfgMu.RLock()
+	endpoint = c.endpoint
+	token = c.token
+	sessionID = c.sessionID
+	channelID = c.channelID
+	c.cfgMu.RUnlock()
+	return endpoint, token, sessionID, channelID
+}
+
+// UpdateServer switches the connection to a new voice server endpoint and token
+// after a VOICE_SERVER_UPDATE dispatch and triggers an immediate fresh Identify.
+func (c *Connection) UpdateServer(endpoint, token string) error {
+	if token == "" {
+		return errors.New("voice: empty token")
+	}
+	if _, err := buildVoiceWSURL(endpoint); err != nil {
+		return err
+	}
+	if c.closing.Load() {
+		return errors.New("voice: connection is closed")
+	}
+
+	c.cfgMu.Lock()
+	c.endpoint = endpoint
+	c.token = token
+	c.cfgMu.Unlock()
+
+	c.triggerFreshReconnect("voice server updated")
+	return nil
+}
+
+// UpdateSession updates the channel ID and session ID after a VOICE_STATE_UPDATE
+// dispatch (for example when moved between voice channels). If sessionID changed,
+// a fresh Voice Identify is triggered.
+func (c *Connection) UpdateSession(channelID snowflake.ID, sessionID string) error {
+	if channelID == 0 || sessionID == "" {
+		return errors.New("voice: channelID and sessionID are required")
+	}
+	if c.closing.Load() {
+		return errors.New("voice: connection is closed")
+	}
+
+	c.cfgMu.Lock()
+	prevSession := c.sessionID
+	c.channelID = channelID
+	c.sessionID = sessionID
+	c.cfgMu.Unlock()
+
+	if dave := c.currentDAVE(); dave != nil {
+		dave.SetChannelID(channelID)
+	}
+	if prevSession != "" && sessionID != prevSession {
+		c.triggerFreshReconnect("voice session updated")
+	}
+	return nil
+}
+
+func (c *Connection) triggerFreshReconnect(reason string) {
+	c.forceFreshIdent.Store(true)
+	c.seq.Store(-1)
+
+	c.sessMu.Lock()
+	sessCancel := c.sessCancel
+	c.sessMu.Unlock()
+	if sessCancel != nil {
+		sessCancel()
+	}
+
+	c.closeMedia()
+	if conn := c.currentWS(); conn != nil {
+		_ = conn.Close(websocket.StatusGoingAway, reason)
+	}
+	select {
+	case c.migrateCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Connection) drainMigrate() {
+	for {
+		select {
+		case <-c.migrateCh:
+		default:
+			return
+		}
 	}
 }
 
@@ -198,7 +324,8 @@ func (c *Connection) Err() error {
 // Connect opens the Voice Gateway v8 WebSocket, performs UDP IP Discovery, selects
 // AEAD encryption, and blocks until the connection reaches StatusReady (or fails).
 func (c *Connection) Connect(ctx context.Context) error {
-	if c.cfg.Endpoint == "" || c.cfg.Token == "" || c.cfg.SessionID == "" {
+	endpoint, token, sessionID, _ := c.snapshotIdentifiers()
+	if endpoint == "" || token == "" || sessionID == "" {
 		return errors.New("voice: Endpoint, SessionID, and Token are required")
 	}
 
@@ -365,18 +492,29 @@ func (c *Connection) runLoop(ctx context.Context) {
 		}
 
 		res := c.runSession(ctx)
-		if res.fatalErr != nil {
+		if res.fatalErr != nil && !c.forceFreshIdent.Load() {
 			c.setFatalErr(res.fatalErr)
 			return
 		}
 		if ctx.Err() != nil || c.closing.Load() {
 			return
 		}
+		if res.wasReady {
+			attempt = 0
+		}
+		if res.immediate || c.forceFreshIdent.Load() {
+			attempt = 0
+			c.drainMigrate()
+			continue
+		}
 
 		attempt++
 		backoff := min(500*time.Millisecond<<min(attempt, 6), 15*time.Second)
 		timer := time.NewTimer(backoff)
 		select {
+		case <-c.migrateCh:
+			timer.Stop()
+			attempt = 0
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
@@ -386,7 +524,9 @@ func (c *Connection) runLoop(ctx context.Context) {
 }
 
 type sessionResult struct {
-	fatalErr error
+	fatalErr  error
+	immediate bool
+	wasReady  bool
 }
 
 func (c *Connection) runSession(parentCtx context.Context) sessionResult {
@@ -394,40 +534,56 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 	defer wg.Wait()
 
 	sessCtx, sessCancel := context.WithCancel(parentCtx)
-	defer sessCancel()
+	c.sessMu.Lock()
+	c.sessCancel = sessCancel
+	c.sessMu.Unlock()
+	defer func() {
+		c.sessMu.Lock()
+		c.sessCancel = nil
+		c.sessMu.Unlock()
+		sessCancel()
+	}()
 
-	wsURL, err := buildVoiceWSURL(c.cfg.Endpoint)
+	fresh := c.forceFreshIdent.Swap(false)
+	endpoint, token, sessionID, _ := c.snapshotIdentifiers()
+
+	wsURL, err := buildVoiceWSURL(endpoint)
 	if err != nil {
 		return sessionResult{fatalErr: err}
 	}
 
-	canResume := c.hasEstablishedMedia() && c.seq.Load() >= 0
+	canResume := !fresh && c.hasEstablishedMedia() && c.seq.Load() >= 0
 	if canResume {
 		c.status.Store(uint32(StatusResuming))
 	} else {
 		c.status.Store(uint32(StatusConnecting))
+		c.stateMu.Lock()
+		clear(c.ssrcToUser)
+		clear(c.connectedUsers)
+		c.stateMu.Unlock()
 	}
 
 	dialCtx, dialCancel := context.WithTimeout(sessCtx, c.cfg.HandshakeTimeout)
 	ws, _, err := websocket.Dial(dialCtx, wsURL, c.cfg.DialOptions)
 	dialCancel()
 	if err != nil {
-		return sessionResult{}
+		return sessionResult{immediate: c.forceFreshIdent.Load()}
 	}
 
 	ws.SetReadLimit(4 << 20)
 	c.setWS(ws)
 	defer c.clearWS(ws)
 	helloHandled := false
+	wasReady := false
 
 	if canResume {
 		if err := c.writeJSON(sessCtx, ws, OpResume, ResumeData{
 			ServerID:  c.cfg.GuildID,
-			SessionID: c.cfg.SessionID,
-			Token:     c.cfg.Token,
+			SessionID: sessionID,
+			Token:     token,
 			SeqAck:    c.seq.Load(),
 		}); err != nil {
-			return sessionResult{}
+			return sessionResult{immediate: c.forceFreshIdent.Load()}
 		}
 	} else {
 		c.status.Store(uint32(StatusIdentifying))
@@ -438,24 +594,28 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 		if err := c.writeJSON(sessCtx, ws, OpIdentify, IdentifyData{
 			ServerID:               c.cfg.GuildID,
 			UserID:                 c.cfg.UserID,
-			SessionID:              c.cfg.SessionID,
-			Token:                  c.cfg.Token,
+			SessionID:              sessionID,
+			Token:                  token,
 			MaxDaveProtocolVersion: maxDave,
 		}); err != nil {
-			return sessionResult{}
+			return sessionResult{immediate: c.forceFreshIdent.Load()}
 		}
 	}
 
 	for {
 		msgType, raw, err := ws.Read(sessCtx)
 		if err != nil {
+			if c.forceFreshIdent.Load() || (sessCtx.Err() != nil && parentCtx.Err() == nil) {
+				return sessionResult{immediate: true, wasReady: wasReady}
+			}
 			code := int(websocket.CloseStatus(err))
 			if code >= 4000 && code != 4015 {
 				return sessionResult{
 					fatalErr: fmt.Errorf("voice: fatal close code %d: %w", code, err),
+					wasReady: wasReady,
 				}
 			}
-			return sessionResult{}
+			return sessionResult{wasReady: wasReady}
 		}
 
 		if msgType == websocket.MessageBinary {
@@ -509,20 +669,21 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 		case OpReady:
 			var ready ReadyData
 			if err := jsonv2.Unmarshal(pkt.Data, &ready); err != nil {
-				return sessionResult{fatalErr: fmt.Errorf("voice: decode OpReady: %w", err)}
+				return sessionResult{fatalErr: fmt.Errorf("voice: decode OpReady: %w", err), wasReady: wasReady}
 			}
 			if err := c.setupUDPAndSelectProtocol(sessCtx, ws, ready); err != nil {
-				return sessionResult{}
+				return sessionResult{immediate: c.forceFreshIdent.Load(), wasReady: wasReady}
 			}
 
 		case OpSessionDescription:
 			var desc SessionDescriptionData
 			if err := jsonv2.Unmarshal(pkt.Data, &desc); err != nil {
-				return sessionResult{fatalErr: fmt.Errorf("voice: decode SessionDescription: %w", err)}
+				return sessionResult{fatalErr: fmt.Errorf("voice: decode SessionDescription: %w", err), wasReady: wasReady}
 			}
 			if err := c.activateMedia(sessCtx, ws, desc, &wg); err != nil {
-				return sessionResult{fatalErr: err}
+				return sessionResult{fatalErr: err, wasReady: wasReady}
 			}
+			wasReady = true
 
 		case OpResumed:
 			c.mediaMu.Lock()
@@ -532,6 +693,7 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 			dave := c.dave
 			c.mediaMu.Unlock()
 			c.status.Store(uint32(StatusReady))
+			wasReady = true
 			c.startUDPLoops(sessCtx, ws, udp, pCipher, dave, &wg)
 
 		case OpSpeaking:
@@ -617,12 +779,22 @@ func (c *Connection) setupUDPAndSelectProtocol(ctx context.Context, ws *websocke
 	}
 
 	_ = udp.SetReadDeadline(time.Now().Add(c.cfg.HandshakeTimeout))
+	stopWatchDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = udp.SetReadDeadline(time.Now())
+		case <-stopWatchDone:
+		}
+	}()
+
 	buf := make([]byte, 128)
 	var localIP string
 	var localPort uint16
 	for {
 		n, err := udp.Read(buf)
 		if err != nil {
+			close(stopWatchDone)
 			_ = udp.Close()
 			return err
 		}
@@ -635,6 +807,7 @@ func (c *Connection) setupUDPAndSelectProtocol(ctx context.Context, ws *websocke
 			break
 		}
 	}
+	close(stopWatchDone)
 	_ = udp.SetReadDeadline(time.Time{})
 
 	mode, err := c.chooseEncryptionMode(ready.Modes)
@@ -687,7 +860,7 @@ func (c *Connection) activateMedia(ctx context.Context, ws *websocket.Conn, desc
 		dave, kp, err = NewDAVECoordinator(
 			desc.DaveProtocolVersion,
 			c.cfg.UserID,
-			c.cfg.ChannelID,
+			c.ChannelID(),
 			c.cfg.DAVEEngine,
 			c.cfg.DAVEFailureTolerance,
 		)
@@ -848,6 +1021,20 @@ func (c *Connection) udpReadLoop(ctx context.Context, ws *websocket.Conn, udp ne
 	for {
 		n, err := udp.Read(buf)
 		if err != nil {
+			if ctx.Err() != nil || c.closing.Load() {
+				return
+			}
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				_ = udp.SetReadDeadline(time.Time{})
+				continue
+			}
+			if errors.Is(err, net.ErrClosed) && c.forceFreshIdent.Load() {
+				return
+			}
+			c.logger.Warn("voice UDP read error, triggering reconnect", "guild_id", c.cfg.GuildID, "err", err)
+			c.closeMedia()
+			_ = ws.Close(websocket.StatusGoingAway, "udp read error")
 			return
 		}
 		raw := buf[:n]
