@@ -7,7 +7,7 @@ testbot/
 # Binaries, test artifacts, and IDE/OS files
 bin/
 dist/
-.agents/bin/
+.agents/
 *.test
 *.out
 coverage.txt

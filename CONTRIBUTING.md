@@ -27,8 +27,11 @@ go test -count=1 -race ./...
 CGO_ENABLED=0 go test -tags=e2e -c -o /dev/null .
 ```
 
-To run the full quality gate (vet, race tests, fuzz smoke tests, hot-path benchmarks, DAG check, and OpenAPI v10 specdiff):
+Verify examples:
 
 ```bash
-bash .agents/skills/discord-verify-and-bench/scripts/verify.sh
+for dir in _examples/*/; do
+  CGO_ENABLED=0 go vet "./${dir%/}"
+  CGO_ENABLED=0 go build -o /dev/null "./${dir%/}"
+done
 ```

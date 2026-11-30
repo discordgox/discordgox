@@ -1,6 +1,0 @@
-{
-  "name": "discord-go-toolkit",
-  "displayName": "discord.go Developer Toolkit",
-  "description": "Zero-dependency Go AST inspector, Discord API v10 SpecDiff, and Discord API v10 reference MCP servers for discord.go.",
-  "version": "1.0.0"
-}

@@ -67,13 +67,6 @@ Modular Go API/state design and rate-limit/gateway patterns were analyzed from
 
 ---
 
-## petergyang/no-ai-slop
-
-The agent editing skill in `.agents/skills/no-ai-slop/` is adapted from
-`github.com/petergyang/no-ai-slop` (MIT License).
-
----
-
 ## Direct Go Dependencies
 
 - `github.com/coder/websocket` — ISC License
