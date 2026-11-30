@@ -3,13 +3,16 @@ package cache
 import (
 	"context"
 	"encoding/json/jsontext"
-	"github.com/discordgox/discordgox/snowflake"
-	"github.com/discordgox/discordgox/types"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/snowflake"
+	"github.com/discordgox/discordgox/types"
 )
 
 func TestCollectionOperationsAndConcurrency(t *testing.T) {
@@ -278,10 +281,355 @@ func TestScopeIndexPrunedOnLRUEviction(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		_ = idx.Set(ctx, CompositeKey{ScopeID: 10, EntityID: snowflake.ID(i)}, i)
 	}
-	idx.mu.RLock()
-	n := len(idx.keyScopes)
-	idx.mu.RUnlock()
+	n := idx.indexedKeyCount()
 	if n != 2 {
 		t.Fatalf("index tracks %d keys after eviction, want 2", n)
+	}
+}
+
+type mockHookableStore[K comparable, V any] struct {
+	mu      sync.Mutex
+	items   map[K]V
+	onEvict func(K)
+}
+
+func (s *mockHookableStore[K, V]) Get(_ context.Context, k K) (V, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.items[k]
+	return v, ok, nil
+}
+
+func (s *mockHookableStore[K, V]) Set(_ context.Context, k K, v V) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.items == nil {
+		s.items = make(map[K]V)
+	}
+	s.items[k] = v
+	return nil
+}
+
+func (s *mockHookableStore[K, V]) Delete(_ context.Context, k K) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.items, k)
+	return nil
+}
+
+func (s *mockHookableStore[K, V]) Clear(_ context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.items)
+	return nil
+}
+
+func (s *mockHookableStore[K, V]) Len(_ context.Context) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.items), nil
+}
+
+func (s *mockHookableStore[K, V]) Sweep(_ context.Context, _ func(K, V, time.Time) bool) (int, error) {
+	return 0, nil
+}
+
+func (s *mockHookableStore[K, V]) Range(_ context.Context, fn func(K, V) bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, v := range s.items {
+		if !fn(k, v) {
+			break
+		}
+	}
+	return nil
+}
+
+func (s *mockHookableStore[K, V]) SetEvictHook(fn func(K)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onEvict = fn
+}
+
+func (s *mockHookableStore[K, V]) triggerEvict(k K) {
+	s.mu.Lock()
+	delete(s.items, k)
+	hook := s.onEvict
+	s.mu.Unlock()
+	if hook != nil {
+		hook(k)
+	}
+}
+
+func TestScopeIndexedStoreDeleteByScopeAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryStore[CompositeKey, int](Policy[CompositeKey, int]{})
+	idx := newScopeIndexedStore[CompositeKey, int](mem, func(k CompositeKey, _ int) (snowflake.ID, bool) {
+		return k.ScopeID, true
+	})
+
+	for i := 1; i <= 50; i++ {
+		_ = idx.Set(ctx, CompositeKey{ScopeID: 10, EntityID: snowflake.ID(i)}, i)
+		_ = idx.Set(ctx, CompositeKey{ScopeID: 20, EntityID: snowflake.ID(i)}, i*10)
+	}
+
+	removed, err := idx.DeleteByScope(ctx, 10)
+	if err != nil || removed != 50 {
+		t.Fatalf("DeleteByScope(10) = (%d, %v), want (50, nil)", removed, err)
+	}
+	if got, err := idx.GetByScope(ctx, 10); err != nil || len(got) != 0 {
+		t.Fatalf("GetByScope(10) after delete = (%v, %v), want empty", got, err)
+	}
+	if got, err := idx.GetByScope(ctx, 20); err != nil || len(got) != 50 {
+		t.Fatalf("GetByScope(20) = (%d, %v), want 50", len(got), err)
+	}
+	if innerLen, _ := mem.Len(ctx); innerLen != 50 || idx.indexedKeyCount() != 50 {
+		t.Fatalf("lengths = (inner=%d, idx=%d), want (50, 50)", innerLen, idx.indexedKeyCount())
+	}
+
+	// Concurrent Set/Delete/GetByScope across shared scopes with disjoint worker keys.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			base := snowflake.ID(1000 + worker*100)
+			for i := range 50 {
+				scope := snowflake.ID(1 + (i % 4))
+				key := CompositeKey{ScopeID: scope, EntityID: base + snowflake.ID(i)}
+				_ = idx.Set(ctx, key, i)
+				if i%3 == 0 {
+					_ = idx.Delete(ctx, key)
+				}
+				if i%7 == 0 {
+					_, _ = idx.GetByScope(ctx, scope)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	innerLen, _ := mem.Len(ctx)
+	if innerLen != idx.indexedKeyCount() {
+		t.Fatalf("post-concurrency mismatch: inner=%d, idx=%d", innerLen, idx.indexedKeyCount())
+	}
+
+	// Stress overlapping keys including concurrent DeleteByScope under -race.
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			scope := snowflake.ID(200 + (worker % 2))
+			for i := range 40 {
+				key := CompositeKey{ScopeID: scope, EntityID: snowflake.ID(i % 10)}
+				switch i % 4 {
+				case 0:
+					_ = idx.Set(ctx, key, worker*100+i)
+				case 1:
+					_ = idx.Delete(ctx, key)
+				case 2:
+					_, _ = idx.GetByScope(ctx, scope)
+				case 3:
+					_, _ = idx.DeleteByScope(ctx, scope)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	for _, sc := range []snowflake.ID{200, 201} {
+		if _, err := idx.DeleteByScope(ctx, sc); err != nil {
+			t.Fatalf("final DeleteByScope(%d): %v", sc, err)
+		}
+	}
+}
+
+func TestScopeIndexedStoreExternalEvictionHook(t *testing.T) {
+	ctx := context.Background()
+	ext := &mockHookableStore[CompositeKey, int]{}
+	idx := newScopeIndexedStore[CompositeKey, int](ext, func(k CompositeKey, _ int) (snowflake.ID, bool) {
+		return k.ScopeID, true
+	})
+
+	k := CompositeKey{ScopeID: 77, EntityID: 88}
+	if err := idx.Set(ctx, k, 42); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if idx.indexedKeyCount() != 1 {
+		t.Fatalf("indexedKeyCount = %d, want 1", idx.indexedKeyCount())
+	}
+
+	ext.triggerEvict(k)
+	if idx.indexedKeyCount() != 0 {
+		t.Fatalf("indexedKeyCount after external eviction = %d, want 0", idx.indexedKeyCount())
+	}
+	if got, err := idx.GetByScope(ctx, 77); err != nil || len(got) != 0 {
+		t.Fatalf("GetByScope after external eviction = (%v, %v), want empty", got, err)
+	}
+}
+
+func TestStateCacheGuildDeleteDeletesAllScopedEntities(t *testing.T) {
+	ctx := context.Background()
+	sc := NewStateCache(DefaultConfig())
+
+	populateGuild := func(gid, chID, uid, msgID, roleID, emojiID, schedID, soundID snowflake.ID) {
+		_ = sc.Guilds.Set(ctx, gid, types.GuildData{ID: gid, Name: fmt.Sprintf("guild-%d", gid)})
+		_ = sc.Channels.Set(ctx, chID, types.ChannelData{ID: chID, GuildID: option.Some(gid)})
+		_ = sc.Roles.Set(ctx, CompositeKey{ScopeID: gid, EntityID: roleID}, types.RoleData{ID: roleID, Name: "role"})
+		_ = sc.Emojis.Set(ctx, CompositeKey{ScopeID: gid, EntityID: emojiID}, types.EmojiData{ID: option.Value(emojiID), Name: option.Value("em")})
+		_ = sc.Members.Set(ctx, CompositeKey{ScopeID: gid, EntityID: uid}, types.MemberData{GuildID: gid, User: &types.UserData{ID: uid, Username: "u"}})
+		_ = sc.VoiceStates.Set(ctx, CompositeKey{ScopeID: gid, EntityID: uid}, types.VoiceStateData{GuildID: option.Some(gid), ChannelID: option.Value(chID), UserID: uid})
+		_ = sc.Presences.Set(ctx, CompositeKey{ScopeID: gid, EntityID: uid}, types.PresenceUpdateData{GuildID: gid, User: types.PresenceUserStub{ID: uid}})
+		_ = sc.StageInstances.Set(ctx, chID, types.StageInstanceData{ID: chID + 1, GuildID: gid, ChannelID: chID, Topic: "stage"})
+		_ = sc.ScheduledEvents.Set(ctx, CompositeKey{ScopeID: gid, EntityID: schedID}, types.GuildScheduledEventData{ID: schedID, GuildID: gid, Name: "ev"})
+		_ = sc.SoundboardSounds.Set(ctx, CompositeKey{ScopeID: gid, EntityID: soundID}, types.SoundboardSoundData{SoundID: soundID, GuildID: option.Some(gid), Name: "snd"})
+		_ = sc.Messages.Set(ctx, CompositeKey{ScopeID: chID, EntityID: msgID}, types.MessageData{ID: msgID, ChannelID: chID, GuildID: option.Some(gid), Content: "hi"})
+	}
+
+	populateGuild(1, 101, 1001, 10001, 11, 21, 31, 41)
+	populateGuild(2, 202, 2002, 20002, 12, 22, 32, 42)
+
+	if err := sc.ApplyGatewayEvent(ctx, "GUILD_DELETE", jsontext.Value(`{"id":"1"}`)); err != nil {
+		t.Fatalf("ApplyGatewayEvent GUILD_DELETE: %v", err)
+	}
+
+	// Guild 1 entities must all be removed.
+	if _, ok, _ := sc.Guilds.Get(ctx, 1); ok {
+		t.Fatal("guild 1 still cached")
+	}
+	if _, ok, _ := sc.Channels.Get(ctx, 101); ok {
+		t.Fatal("guild 1 channel still cached")
+	}
+	if _, ok, _ := sc.Roles.Get(ctx, CompositeKey{ScopeID: 1, EntityID: 11}); ok {
+		t.Fatal("guild 1 role still cached")
+	}
+	if _, ok, _ := sc.Emojis.Get(ctx, CompositeKey{ScopeID: 1, EntityID: 21}); ok {
+		t.Fatal("guild 1 emoji still cached")
+	}
+	if _, ok, _ := sc.Members.Get(ctx, CompositeKey{ScopeID: 1, EntityID: 1001}); ok {
+		t.Fatal("guild 1 member still cached")
+	}
+	if _, ok, _ := sc.VoiceStates.Get(ctx, CompositeKey{ScopeID: 1, EntityID: 1001}); ok {
+		t.Fatal("guild 1 voice state still cached")
+	}
+	if _, ok, _ := sc.Presences.Get(ctx, CompositeKey{ScopeID: 1, EntityID: 1001}); ok {
+		t.Fatal("guild 1 presence still cached")
+	}
+	if _, ok, _ := sc.StageInstances.Get(ctx, 101); ok {
+		t.Fatal("guild 1 stage instance still cached")
+	}
+	if _, ok, _ := sc.ScheduledEvents.Get(ctx, CompositeKey{ScopeID: 1, EntityID: 31}); ok {
+		t.Fatal("guild 1 scheduled event still cached")
+	}
+	if _, ok, _ := sc.SoundboardSounds.Get(ctx, CompositeKey{ScopeID: 1, EntityID: 41}); ok {
+		t.Fatal("guild 1 soundboard sound still cached")
+	}
+	if _, ok, _ := sc.Messages.Get(ctx, CompositeKey{ScopeID: 101, EntityID: 10001}); ok {
+		t.Fatal("guild 1 message still cached")
+	}
+
+	// Guild 2 entities must remain untouched.
+	if _, ok, _ := sc.Guilds.Get(ctx, 2); !ok {
+		t.Fatal("guild 2 missing")
+	}
+	if _, ok, _ := sc.Channels.Get(ctx, 202); !ok {
+		t.Fatal("guild 2 channel missing")
+	}
+	if _, ok, _ := sc.Members.Get(ctx, CompositeKey{ScopeID: 2, EntityID: 2002}); !ok {
+		t.Fatal("guild 2 member missing")
+	}
+	if _, ok, _ := sc.VoiceStates.Get(ctx, CompositeKey{ScopeID: 2, EntityID: 2002}); !ok {
+		t.Fatal("guild 2 voice state missing")
+	}
+	if _, ok, _ := sc.Presences.Get(ctx, CompositeKey{ScopeID: 2, EntityID: 2002}); !ok {
+		t.Fatal("guild 2 presence missing")
+	}
+	if _, ok, _ := sc.StageInstances.Get(ctx, 202); !ok {
+		t.Fatal("guild 2 stage instance missing")
+	}
+	if _, ok, _ := sc.Messages.Get(ctx, CompositeKey{ScopeID: 202, EntityID: 20002}); !ok {
+		t.Fatal("guild 2 message missing")
+	}
+}
+
+func BenchmarkScopeIndexedStoreParallelSet(b *testing.B) {
+	ctx := context.Background()
+	cfg := DefaultConfig()
+	cfg.Members.Policy.MaxSize = 0
+	sc := NewStateCache(cfg)
+
+	var seq atomic.Uint64
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			n := seq.Add(1)
+			gid := snowflake.ID(1000 + (n & 63))
+			uid := snowflake.ID(100_000 + (n & 8191))
+			_ = sc.Members.Set(ctx, CompositeKey{ScopeID: gid, EntityID: uid}, types.MemberData{
+				GuildID: gid,
+				User:    &types.UserData{ID: uid, Username: "bench"},
+			})
+		}
+	})
+}
+
+func BenchmarkStateCacheGuildDelete(b *testing.B) {
+	for _, bgEntries := range []int{10_000, 100_000} {
+		b.Run(fmt.Sprintf("bg=%d", bgEntries), func(b *testing.B) {
+			ctx := context.Background()
+			cfg := DefaultConfig()
+			cfg.Members.Policy.MaxSize = 0
+			cfg.Messages.Policy.MaxSize = 0
+			cfg.Messages.Policy.TTL = 0
+			cfg.Presences.Policy.MaxSize = 0
+			sc := NewStateCache(cfg)
+
+			for i := range bgEntries {
+				gid := snowflake.ID(100 + (i % 100))
+				uid := snowflake.ID(1_000_000 + i)
+				_ = sc.Members.Set(ctx, CompositeKey{ScopeID: gid, EntityID: uid}, types.MemberData{
+					GuildID: gid,
+					User:    &types.UserData{ID: uid, Username: "bg"},
+				})
+			}
+
+			const targetGuildID snowflake.ID = 999
+			seedTarget := func() {
+				_ = sc.Guilds.Set(ctx, targetGuildID, types.GuildData{ID: targetGuildID, Name: "target"})
+				for m := range 1000 {
+					uid := snowflake.ID(5_000_000 + m)
+					_ = sc.Members.Set(ctx, CompositeKey{ScopeID: targetGuildID, EntityID: uid}, types.MemberData{
+						GuildID: targetGuildID,
+						User:    &types.UserData{ID: uid, Username: "target"},
+					})
+				}
+				for ch := range 10 {
+					cid := snowflake.ID(6_000_000 + ch)
+					_ = sc.Channels.Set(ctx, cid, types.ChannelData{ID: cid, GuildID: option.Some(targetGuildID)})
+					for msg := range 10 {
+						mid := snowflake.ID(7_000_000 + ch*10 + msg)
+						_ = sc.Messages.Set(ctx, CompositeKey{ScopeID: cid, EntityID: mid}, types.MessageData{
+							ID:        mid,
+							ChannelID: cid,
+							GuildID:   option.Some(targetGuildID),
+							Content:   "hi",
+						})
+					}
+				}
+			}
+
+			payload := jsontext.Value(`{"id":"999"}`)
+			seedTarget()
+			b.ResetTimer()
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if err := sc.ApplyGatewayEvent(ctx, "GUILD_DELETE", payload); err != nil {
+					b.Fatal(err)
+				}
+				b.StopTimer()
+				seedTarget()
+				b.StartTimer()
+			}
+		})
 	}
 }

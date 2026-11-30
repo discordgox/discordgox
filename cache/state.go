@@ -148,6 +148,22 @@ func channelScope(_ snowflake.ID, ch types.ChannelData) (snowflake.ID, bool) {
 	return ch.GuildID.Unwrap()
 }
 
+func stageInstanceScope(_ snowflake.ID, st types.StageInstanceData) (snowflake.ID, bool) {
+	return st.GuildID, st.GuildID != 0
+}
+
+func deleteByScope[K comparable, V any](
+	ctx context.Context,
+	st Store[K, V],
+	scopeID snowflake.ID,
+	fallback func(K, V, time.Time) bool,
+) (int, error) {
+	if sd, ok := st.(ScopedDeleter); ok {
+		return sd.DeleteByScope(ctx, scopeID)
+	}
+	return st.Sweep(ctx, fallback)
+}
+
 // NewStateCache constructs a StateCache initialized from cfg.
 func NewStateCache(cfg Config) *StateCache {
 	return &StateCache{
@@ -158,9 +174,9 @@ func NewStateCache(cfg Config) *StateCache {
 		Roles:            resolveIndexed(cfg.Roles, "roles", cfg.Metrics, compositeScope[types.RoleData]),
 		Emojis:           resolveIndexed(cfg.Emojis, "emojis", cfg.Metrics, compositeScope[types.EmojiData]),
 		Messages:         resolveIndexed(cfg.Messages, "messages", cfg.Metrics, compositeScope[types.MessageData]),
-		VoiceStates:      cfg.VoiceStates.resolve("voice_states", cfg.Metrics),
-		Presences:        cfg.Presences.resolve("presences", cfg.Metrics),
-		StageInstances:   cfg.StageInstances.resolve("stage_instances", cfg.Metrics),
+		VoiceStates:      resolveIndexed(cfg.VoiceStates, "voice_states", cfg.Metrics, compositeScope[types.VoiceStateData]),
+		Presences:        resolveIndexed(cfg.Presences, "presences", cfg.Metrics, compositeScope[types.PresenceUpdateData]),
+		StageInstances:   resolveIndexed(cfg.StageInstances, "stage_instances", cfg.Metrics, stageInstanceScope),
 		ScheduledEvents:  resolveIndexed(cfg.ScheduledEvents, "scheduled_events", cfg.Metrics, compositeScope[types.GuildScheduledEventData]),
 		SoundboardSounds: resolveIndexed(cfg.SoundboardSounds, "soundboard_sounds", cfg.Metrics, compositeScope[types.SoundboardSoundData]),
 	}
@@ -317,33 +333,49 @@ func (s *StateCache) ApplyGatewayEvent(ctx context.Context, eventType string, da
 			return err
 		}
 		// Clean up guild-scoped entities when permanently removed from the guild.
-		_, _ = s.Roles.Sweep(ctx, func(k CompositeKey, _ types.RoleData, _ time.Time) bool { return k.ScopeID == ug.ID })
-		_, _ = s.Emojis.Sweep(ctx, func(k CompositeKey, _ types.EmojiData, _ time.Time) bool { return k.ScopeID == ug.ID })
-		_, _ = s.Members.Sweep(ctx, func(k CompositeKey, _ types.MemberData, _ time.Time) bool { return k.ScopeID == ug.ID })
-		_, _ = s.VoiceStates.Sweep(ctx, func(k CompositeKey, _ types.VoiceStateData, _ time.Time) bool { return k.ScopeID == ug.ID })
-		_, _ = s.Presences.Sweep(ctx, func(k CompositeKey, _ types.PresenceUpdateData, _ time.Time) bool { return k.ScopeID == ug.ID })
-		_, _ = s.ScheduledEvents.Sweep(ctx, func(k CompositeKey, _ types.GuildScheduledEventData, _ time.Time) bool { return k.ScopeID == ug.ID })
-		_, _ = s.SoundboardSounds.Sweep(ctx, func(k CompositeKey, _ types.SoundboardSoundData, _ time.Time) bool { return k.ScopeID == ug.ID })
-		_, _ = s.StageInstances.Sweep(ctx, func(_ snowflake.ID, st types.StageInstanceData, _ time.Time) bool { return st.GuildID == ug.ID })
-		var deletedChannelIDs map[snowflake.ID]struct{}
-		_, _ = s.Channels.Sweep(ctx, func(_ snowflake.ID, ch types.ChannelData, _ time.Time) bool {
-			gid, ok := ch.GuildID.Unwrap()
-			if ok && gid == ug.ID {
-				if deletedChannelIDs == nil {
-					deletedChannelIDs = make(map[snowflake.ID]struct{})
+		_, _ = deleteByScope(ctx, s.Roles, ug.ID, func(k CompositeKey, _ types.RoleData, _ time.Time) bool { return k.ScopeID == ug.ID })
+		_, _ = deleteByScope(ctx, s.Emojis, ug.ID, func(k CompositeKey, _ types.EmojiData, _ time.Time) bool { return k.ScopeID == ug.ID })
+		_, _ = deleteByScope(ctx, s.Members, ug.ID, func(k CompositeKey, _ types.MemberData, _ time.Time) bool { return k.ScopeID == ug.ID })
+		_, _ = deleteByScope(ctx, s.VoiceStates, ug.ID, func(k CompositeKey, _ types.VoiceStateData, _ time.Time) bool { return k.ScopeID == ug.ID })
+		_, _ = deleteByScope(ctx, s.Presences, ug.ID, func(k CompositeKey, _ types.PresenceUpdateData, _ time.Time) bool { return k.ScopeID == ug.ID })
+		_, _ = deleteByScope(ctx, s.ScheduledEvents, ug.ID, func(k CompositeKey, _ types.GuildScheduledEventData, _ time.Time) bool { return k.ScopeID == ug.ID })
+		_, _ = deleteByScope(ctx, s.SoundboardSounds, ug.ID, func(k CompositeKey, _ types.SoundboardSoundData, _ time.Time) bool { return k.ScopeID == ug.ID })
+		_, _ = deleteByScope(ctx, s.StageInstances, ug.ID, func(_ snowflake.ID, st types.StageInstanceData, _ time.Time) bool { return st.GuildID == ug.ID })
+		_, chanDel := s.Channels.(ScopedDeleter)
+		_, msgDel := s.Messages.(ScopedDeleter)
+		if chanDel && msgDel {
+			if guildChannels, err := s.GuildChannels(ctx, ug.ID); err == nil {
+				for _, ch := range guildChannels {
+					_, _ = deleteByScope(ctx, s.Messages, ch.ID, func(k CompositeKey, _ types.MessageData, _ time.Time) bool {
+						return k.ScopeID == ch.ID
+					})
 				}
-				deletedChannelIDs[ch.ID] = struct{}{}
-				return true
 			}
-			return false
-		})
-		_, _ = s.Messages.Sweep(ctx, func(k CompositeKey, msg types.MessageData, _ time.Time) bool {
-			if gid, ok := msg.GuildID.Unwrap(); ok && gid == ug.ID {
-				return true
-			}
-			_, inDeletedChan := deletedChannelIDs[k.ScopeID]
-			return inDeletedChan
-		})
+			_, _ = deleteByScope(ctx, s.Channels, ug.ID, func(_ snowflake.ID, ch types.ChannelData, _ time.Time) bool {
+				gid, ok := ch.GuildID.Unwrap()
+				return ok && gid == ug.ID
+			})
+		} else {
+			var deletedChannelIDs map[snowflake.ID]struct{}
+			_, _ = s.Channels.Sweep(ctx, func(_ snowflake.ID, ch types.ChannelData, _ time.Time) bool {
+				gid, ok := ch.GuildID.Unwrap()
+				if ok && gid == ug.ID {
+					if deletedChannelIDs == nil {
+						deletedChannelIDs = make(map[snowflake.ID]struct{})
+					}
+					deletedChannelIDs[ch.ID] = struct{}{}
+					return true
+				}
+				return false
+			})
+			_, _ = s.Messages.Sweep(ctx, func(k CompositeKey, msg types.MessageData, _ time.Time) bool {
+				if gid, ok := msg.GuildID.Unwrap(); ok && gid == ug.ID {
+					return true
+				}
+				_, inDeletedChan := deletedChannelIDs[k.ScopeID]
+				return inDeletedChan
+			})
+		}
 		return nil
 
 	case "CHANNEL_CREATE", "CHANNEL_UPDATE", "THREAD_CREATE", "THREAD_UPDATE":
@@ -361,7 +393,7 @@ func (s *StateCache) ApplyGatewayEvent(ctx context.Context, eventType string, da
 		if err := s.Channels.Delete(ctx, ch.ID); err != nil {
 			return err
 		}
-		_, _ = s.Messages.Sweep(ctx, func(k CompositeKey, _ types.MessageData, _ time.Time) bool {
+		_, _ = deleteByScope(ctx, s.Messages, ch.ID, func(k CompositeKey, _ types.MessageData, _ time.Time) bool {
 			return k.ScopeID == ch.ID
 		})
 		return nil
@@ -425,7 +457,7 @@ func (s *StateCache) ApplyGatewayEvent(ctx context.Context, eventType string, da
 		if err := jsonv2.Unmarshal(data, &payload); err != nil {
 			return fmt.Errorf("cache: decode GUILD_EMOJIS_UPDATE: %w", err)
 		}
-		_, _ = s.Emojis.Sweep(ctx, func(k CompositeKey, _ types.EmojiData, _ time.Time) bool {
+		_, _ = deleteByScope(ctx, s.Emojis, payload.GuildID, func(k CompositeKey, _ types.EmojiData, _ time.Time) bool {
 			return k.ScopeID == payload.GuildID
 		})
 		for _, em := range payload.Emojis {
@@ -608,7 +640,7 @@ func (s *StateCache) ApplyGatewayEvent(ctx context.Context, eventType string, da
 		if err := jsonv2.Unmarshal(data, &payload); err != nil {
 			return fmt.Errorf("cache: decode %s: %w", eventType, err)
 		}
-		_, _ = s.SoundboardSounds.Sweep(ctx, func(k CompositeKey, _ types.SoundboardSoundData, _ time.Time) bool {
+		_, _ = deleteByScope(ctx, s.SoundboardSounds, payload.GuildID, func(k CompositeKey, _ types.SoundboardSoundData, _ time.Time) bool {
 			return k.ScopeID == payload.GuildID
 		})
 		for _, sound := range payload.SoundboardSounds {

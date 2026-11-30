@@ -8,6 +8,11 @@ import (
 	"github.com/discordgox/discordgox/snowflake"
 )
 
+const (
+	indexShardCount = 32
+	indexShardMask  = indexShardCount - 1
+)
+
 // ScopedStore is an optional extension of Store for backends that support
 // native secondary-index queries grouped by a parent snowflake ID (such as
 // GuildID or ChannelID).
@@ -16,29 +21,75 @@ type ScopedStore[K comparable, V any] interface {
 	GetByScope(ctx context.Context, scopeID snowflake.ID) ([]V, error)
 }
 
-// scopeIndexedStore wraps a Store[K, V] with an O(1)-key secondary index grouped
-// by a parent scope ID (such as GuildID or ChannelID) so per-guild/per-channel
-// queries avoid full-store O(N) Range scans across all guilds.
-type scopeIndexedStore[K comparable, V any] struct {
-	inner     Store[K, V]
-	scopeOf   func(K, V) (snowflake.ID, bool)
+// ScopedDeleter is an optional extension of Store for backends that can delete
+// all entries belonging to a parent scope ID in O(entries in scope) time.
+type ScopedDeleter interface {
+	DeleteByScope(ctx context.Context, scopeID snowflake.ID) (int, error)
+}
+
+type keyIndexShard[K comparable] struct {
 	mu        sync.RWMutex
-	gen       uint64
-	byScope   map[snowflake.ID]map[K]struct{}
 	keyScopes map[K]snowflake.ID
+}
+
+type scopeIndexShard[K comparable] struct {
+	mu      sync.RWMutex
+	gen     uint64
+	byScope map[snowflake.ID]map[K]struct{}
+}
+
+// scopeIndexedStore wraps a Store[K, V] with a 32-shard O(1)-key secondary index
+// grouped by a parent scope ID (such as GuildID or ChannelID) so per-guild and
+// per-channel queries and deletions avoid full-store scans and global lock contention.
+//
+// Lock ordering invariant: ALWAYS acquire keyIndexShard.mu before scopeIndexShard.mu.
+// Never acquire a keyIndexShard.mu while holding a scopeIndexShard.mu, and never
+// hold two scopeIndexShard locks simultaneously.
+type scopeIndexedStore[K comparable, V any] struct {
+	inner       Store[K, V]
+	scopeOf     func(K, V) (snowflake.ID, bool)
+	keyShards   [indexShardCount]keyIndexShard[K]
+	scopeShards [indexShardCount]scopeIndexShard[K]
 }
 
 func newScopeIndexedStore[K comparable, V any](inner Store[K, V], scopeOf func(K, V) (snowflake.ID, bool)) *scopeIndexedStore[K, V] {
 	idx := &scopeIndexedStore[K, V]{
-		inner:     inner,
-		scopeOf:   scopeOf,
-		byScope:   make(map[snowflake.ID]map[K]struct{}),
-		keyScopes: make(map[K]snowflake.ID),
+		inner:   inner,
+		scopeOf: scopeOf,
 	}
-	if mem, ok := inner.(*MemoryStore[K, V]); ok {
-		mem.onEvict = idx.removeKey
+	for i := range idx.keyShards {
+		idx.keyShards[i].keyScopes = make(map[K]snowflake.ID)
+	}
+	for i := range idx.scopeShards {
+		idx.scopeShards[i].byScope = make(map[snowflake.ID]map[K]struct{})
+	}
+	if hookable, ok := inner.(EvictionHookable[K]); ok {
+		hookable.SetEvictHook(idx.onEvictKey)
 	}
 	return idx
+}
+
+func (s *scopeIndexedStore[K, V]) keyShardFor(key K) *keyIndexShard[K] {
+	return &s.keyShards[hashKey(key)&indexShardMask]
+}
+
+func (s *scopeIndexedStore[K, V]) scopeShardFor(scope snowflake.ID) *scopeIndexShard[K] {
+	return &s.scopeShards[mix64(uint64(scope))&indexShardMask]
+}
+
+func (s *scopeIndexedStore[K, V]) onEvictKey(key K) {
+	s.removeKey(key)
+}
+
+func (s *scopeIndexedStore[K, V]) indexedKeyCount() int {
+	total := 0
+	for i := range s.keyShards {
+		ks := &s.keyShards[i]
+		ks.mu.RLock()
+		total += len(ks.keyScopes)
+		ks.mu.RUnlock()
+	}
+	return total
 }
 
 // Get returns the value for key from the backing store.
@@ -55,20 +106,46 @@ func (s *scopeIndexedStore[K, V]) Set(ctx context.Context, key K, val V) error {
 		s.removeKey(key)
 		return nil
 	}
-	scope, ok := s.scopeOf(key, val)
-	s.mu.Lock()
-	s.gen++
-	s.removeKeyLocked(key)
-	if ok && scope != 0 {
-		set, exists := s.byScope[scope]
+
+	newScope, hasNew := s.scopeOf(key, val)
+	if !hasNew {
+		newScope = 0
+	}
+
+	ks := s.keyShardFor(key)
+	ks.mu.Lock()
+	oldScope, existed := ks.keyScopes[key]
+	if existed && oldScope == newScope && newScope != 0 {
+		ks.mu.Unlock()
+		return nil
+	}
+	if existed && oldScope != newScope {
+		delete(ks.keyScopes, key)
+		oldSS := s.scopeShardFor(oldScope)
+		oldSS.mu.Lock()
+		if set, ok := oldSS.byScope[oldScope]; ok {
+			delete(set, key)
+			if len(set) == 0 {
+				delete(oldSS.byScope, oldScope)
+			}
+		}
+		oldSS.gen++
+		oldSS.mu.Unlock()
+	}
+	if newScope != 0 {
+		newSS := s.scopeShardFor(newScope)
+		newSS.mu.Lock()
+		set, exists := newSS.byScope[newScope]
 		if !exists {
 			set = make(map[K]struct{})
-			s.byScope[scope] = set
+			newSS.byScope[newScope] = set
 		}
 		set[key] = struct{}{}
-		s.keyScopes[key] = scope
+		newSS.gen++
+		newSS.mu.Unlock()
+		ks.keyScopes[key] = newScope
 	}
-	s.mu.Unlock()
+	ks.mu.Unlock()
 	return nil
 }
 
@@ -77,10 +154,7 @@ func (s *scopeIndexedStore[K, V]) Delete(ctx context.Context, key K) error {
 	if err := s.inner.Delete(ctx, key); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.gen++
-	s.removeKeyLocked(key)
-	s.mu.Unlock()
+	s.removeKey(key)
 	return nil
 }
 
@@ -89,11 +163,22 @@ func (s *scopeIndexedStore[K, V]) Clear(ctx context.Context) error {
 	if err := s.inner.Clear(ctx); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.gen++
-	s.byScope = make(map[snowflake.ID]map[K]struct{})
-	s.keyScopes = make(map[K]snowflake.ID)
-	s.mu.Unlock()
+	// Lock key shards in ascending order first, then clear each scope shard one at a time
+	// to preserve the keyShard -> scopeShard lock ordering invariant.
+	for i := range s.keyShards {
+		s.keyShards[i].mu.Lock()
+		clear(s.keyShards[i].keyScopes)
+	}
+	for i := range s.scopeShards {
+		ss := &s.scopeShards[i]
+		ss.mu.Lock()
+		clear(ss.byScope)
+		ss.gen++
+		ss.mu.Unlock()
+	}
+	for i := indexShardCount - 1; i >= 0; i-- {
+		s.keyShards[i].mu.Unlock()
+	}
 	return nil
 }
 
@@ -118,13 +203,8 @@ func (s *scopeIndexedStore[K, V]) Sweep(ctx context.Context, shouldRemove func(k
 		}
 		return false
 	})
-	if len(removed) > 0 {
-		s.mu.Lock()
-		s.gen++
-		for _, k := range removed {
-			s.removeKeyLocked(k)
-		}
-		s.mu.Unlock()
+	for _, k := range removed {
+		s.removeKey(k)
 	}
 	return n, err
 }
@@ -134,42 +214,54 @@ func (s *scopeIndexedStore[K, V]) Range(ctx context.Context, fn func(key K, val 
 	return s.inner.Range(ctx, fn)
 }
 
-func (s *scopeIndexedStore[K, V]) removeKey(key K) {
-	s.mu.Lock()
-	s.gen++
-	s.removeKeyLocked(key)
-	s.mu.Unlock()
-}
-
-func (s *scopeIndexedStore[K, V]) removeKeyLocked(key K) {
-	oldScope, existed := s.keyScopes[key]
+func (s *scopeIndexedStore[K, V]) removeKey(key K) bool {
+	ks := s.keyShardFor(key)
+	ks.mu.Lock()
+	oldScope, existed := ks.keyScopes[key]
 	if !existed {
-		return
+		ks.mu.Unlock()
+		return false
 	}
-	delete(s.keyScopes, key)
-	if set, ok := s.byScope[oldScope]; ok {
+	delete(ks.keyScopes, key)
+
+	ss := s.scopeShardFor(oldScope)
+	ss.mu.Lock()
+	if set, ok := ss.byScope[oldScope]; ok {
 		delete(set, key)
 		if len(set) == 0 {
-			delete(s.byScope, oldScope)
+			delete(ss.byScope, oldScope)
 		}
 	}
+	ss.gen++
+	ss.mu.Unlock()
+
+	ks.mu.Unlock()
+	return true
 }
 
-// GetByScope returns all live cached entries currently indexed under scopeID,
-// lazily pruning any keys that were evicted by LRU/TTL from the backing Store.
-func (s *scopeIndexedStore[K, V]) GetByScope(ctx context.Context, scopeID snowflake.ID) ([]V, error) {
-	s.mu.RLock()
-	set := s.byScope[scopeID]
+func (s *scopeIndexedStore[K, V]) snapshotScopeKeys(scopeID snowflake.ID) []K {
+	ss := s.scopeShardFor(scopeID)
+	ss.mu.RLock()
+	set := ss.byScope[scopeID]
 	if len(set) == 0 {
-		s.mu.RUnlock()
-		return nil, nil
+		ss.mu.RUnlock()
+		return nil
 	}
 	keys := make([]K, 0, len(set))
 	for k := range set {
 		keys = append(keys, k)
 	}
-	snapGen := s.gen
-	s.mu.RUnlock()
+	ss.mu.RUnlock()
+	return keys
+}
+
+// GetByScope returns all live cached entries currently indexed under scopeID,
+// lazily pruning any keys that were evicted by LRU/TTL from the backing Store.
+func (s *scopeIndexedStore[K, V]) GetByScope(ctx context.Context, scopeID snowflake.ID) ([]V, error) {
+	keys := s.snapshotScopeKeys(scopeID)
+	if len(keys) == 0 {
+		return nil, nil
+	}
 
 	out := make([]V, 0, len(keys))
 	var stale []K
@@ -187,25 +279,36 @@ func (s *scopeIndexedStore[K, V]) GetByScope(ctx context.Context, scopeID snowfl
 			stale = append(stale, k)
 		}
 	}
-	if len(stale) > 0 {
-		s.mu.Lock()
-		if s.gen == snapGen {
-			for _, k := range stale {
-				s.removeKeyLocked(k)
-			}
-		} else {
-			s.mu.Unlock()
-			// Re-verify stale keys individually if concurrent mutations happened.
-			for _, k := range stale {
-				if _, ok, gErr := s.inner.Get(ctx, k); gErr == nil && !ok {
-					s.mu.Lock()
-					s.removeKeyLocked(k)
-					s.mu.Unlock()
-				}
-			}
-			return out, nil
+	for _, k := range stale {
+		if _, ok, gErr := s.inner.Get(ctx, k); gErr == nil && !ok {
+			s.removeKey(k)
 		}
-		s.mu.Unlock()
 	}
 	return out, nil
+}
+
+// DeleteByScope deletes all backing store and index entries indexed under scopeID
+// in O(entries in scope) time.
+func (s *scopeIndexedStore[K, V]) DeleteByScope(ctx context.Context, scopeID snowflake.ID) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	keys := s.snapshotScopeKeys(scopeID)
+	if len(keys) == 0 {
+		return 0, nil
+	}
+
+	removed := 0
+	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return removed, err
+		}
+		if err := s.inner.Delete(ctx, k); err != nil {
+			return removed, err
+		}
+		if s.removeKey(k) {
+			removed++
+		}
+	}
+	return removed, nil
 }

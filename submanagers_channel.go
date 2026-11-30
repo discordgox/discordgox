@@ -68,10 +68,16 @@ type ChannelMessageManager struct {
 
 // Cache returns a cached message from this channel, if present.
 func (m ChannelMessageManager) Cache(messageID Snowflake) (*Message, bool) {
+	msg, ok, _ := m.CacheCtx(context.Background(), messageID)
+	return msg, ok
+}
+
+// CacheCtx returns a cached message from this channel using ctx and returns any store error.
+func (m ChannelMessageManager) CacheCtx(ctx context.Context, messageID Snowflake) (*Message, bool, error) {
 	if m.c == nil || m.c.Messages == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	return m.c.Messages.Cache(m.channelID, messageID)
+	return m.c.Messages.CacheCtx(ctx, m.channelID, messageID)
 }
 
 // CacheAll returns all cached messages currently stored for this channel.
