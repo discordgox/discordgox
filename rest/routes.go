@@ -92,7 +92,7 @@ func ParseRoute(method, rawPath string) Route {
 		seg := parts[i]
 		if i > 0 && parts[i-1] == "reactions" {
 			normParts = append(normParts, ":reaction")
-			break
+			continue
 		}
 		if i > 0 && (parts[i-1] == "invites" || parts[i-1] == "templates") {
 			normParts = append(normParts, ":code")
