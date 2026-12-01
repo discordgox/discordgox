@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -159,6 +160,7 @@ func TestREST429And502Retries(t *testing.T) {
 		WithBaseURL(srv.URL),
 		WithRateLimitOffset(0),
 		WithMaxRetries(3),
+		WithRetryNonIdempotent(true),
 		WithOnRateLimit(func(info RateLimitInfo) {
 			mu.Lock()
 			rlEvents = append(rlEvents, info)
@@ -454,4 +456,186 @@ func TestRateLimiterGlobalBucketConcurrentSweep(t *testing.T) {
 	wg.Wait()
 	close(stopSweep)
 	sweepWG.Wait()
+}
+
+func TestRateLimiterShared429DoesNotMutateLocalBucket(t *testing.T) {
+	rl := NewRateLimiter(50, 0)
+	route := RouteChannelMessages(http.MethodPost, 12345)
+
+	lease1, err := rl.Acquire(context.Background(), route, "default", "https://discord.com/api/v10/channels/12345/messages")
+	if err != nil {
+		t.Fatalf("Acquire 1: %v", err)
+	}
+	h1 := make(http.Header)
+	h1.Set("X-RateLimit-Bucket", "bucket-shared-test")
+	h1.Set("X-RateLimit-Limit", "5")
+	h1.Set("X-RateLimit-Remaining", "4")
+	h1.Set("X-RateLimit-Reset-After", "2")
+	lease1.Release(h1, http.StatusOK, 0, false)
+
+	lease2, err := rl.Acquire(context.Background(), route, "default", "https://discord.com/api/v10/channels/12345/messages")
+	if err != nil {
+		t.Fatalf("Acquire 2: %v", err)
+	}
+	b := lease2.bucket
+	b.mu.Lock()
+	origRemaining := b.remaining
+	origResetAt := b.resetAt
+	b.mu.Unlock()
+
+	hShared := make(http.Header)
+	hShared.Set("X-RateLimit-Bucket", "bucket-shared-test")
+	hShared.Set("X-RateLimit-Scope", "shared")
+	hShared.Set("Retry-After", "60")
+	lease2.Release(hShared, http.StatusTooManyRequests, 60*time.Second, false)
+
+	b.mu.Lock()
+	afterRemaining := b.remaining
+	afterResetAt := b.resetAt
+	b.mu.Unlock()
+
+	if afterRemaining != origRemaining || !afterResetAt.Equal(origResetAt) {
+		t.Fatalf("shared 429 mutated local bucket: remaining %d->%d, resetAt %v->%v", origRemaining, afterRemaining, origResetAt, afterResetAt)
+	}
+}
+
+func TestRESTNonIdempotentPOSTRetryPolicy(t *testing.T) {
+	t.Run("default skips POST retry on 502 and reset while GET retries", func(t *testing.T) {
+		var postAttempts atomic.Int32
+		var resetAttempts atomic.Int32
+		var getAttempts atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v10/channels/1/messages":
+				postAttempts.Add(1)
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte("bad gateway"))
+			case "/api/v10/channels/2/messages":
+				resetAttempts.Add(1)
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				w.WriteHeader(http.StatusBadGateway)
+			case "/api/v10/users/@me":
+				if getAttempts.Add(1) == 1 {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"1","username":"ok"}`))
+			}
+		}))
+		defer srv.Close()
+
+		c := New("tok", WithBaseURL(srv.URL+"/api"), WithRateLimitOffset(0), WithMaxRetries(2))
+		if _, err := c.CreateMessage(context.Background(), 1, CreateMessageParams{Content: option.Some("hi")}); err == nil {
+			t.Fatal("expected 502 APIError on POST")
+		}
+		if postAttempts.Load() != 1 {
+			t.Fatalf("POST 502 attempts = %d, want 1", postAttempts.Load())
+		}
+
+		if _, err := c.CreateMessage(context.Background(), 2, CreateMessageParams{Content: option.Some("hi")}); err == nil {
+			t.Fatal("expected network error on hijacked POST")
+		}
+		if resetAttempts.Load() != 1 {
+			t.Fatalf("POST reset attempts = %d, want 1", resetAttempts.Load())
+		}
+
+		u, err := c.GetCurrentUser(context.Background())
+		if err != nil || u.Username != "ok" || getAttempts.Load() != 2 {
+			t.Fatalf("GET retry = (%v, %v, attempts=%d)", u, err, getAttempts.Load())
+		}
+	})
+
+	t.Run("WithRetryNonIdempotent enables POST retry on 502", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"99","channel_id":"1","content":"retried"}`))
+		}))
+		defer srv.Close()
+
+		c := New("tok", WithBaseURL(srv.URL+"/api"), WithRateLimitOffset(0), WithMaxRetries(2), WithRetryNonIdempotent(true))
+		msg, err := c.CreateMessage(context.Background(), 1, CreateMessageParams{Content: option.Some("hi")})
+		if err != nil || msg.ID != 99 || attempts.Load() != 2 {
+			t.Fatalf("POST opt-in retry = (%+v, %v, attempts=%d)", msg, err, attempts.Load())
+		}
+	})
+}
+
+func TestRESTNoFixedClientTimeoutForUploads(t *testing.T) {
+	c := New("tok")
+	if c.httpClient.Timeout != 0 {
+		t.Fatalf("httpClient.Timeout = %v, want 0 (ctx-bounded)", c.httpClient.Timeout)
+	}
+	tr, ok := c.httpClient.Transport.(*http.Transport)
+	if !ok || tr.ResponseHeaderTimeout != 30*time.Second {
+		t.Fatalf("Transport.ResponseHeaderTimeout = %v, want 30s", tr)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		time.Sleep(60 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"55","channel_id":"10","content":"uploaded"}`))
+	}))
+	defer srv.Close()
+
+	rc := New("tok", WithBaseURL(srv.URL+"/api"))
+	okCtx, okCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer okCancel()
+	msg, err := rc.CreateMessage(okCtx, 10, CreateMessageParams{
+		Files: []File{{Name: "slow.txt", Reader: strings.NewReader("payload"), Stream: true}},
+	})
+	if err != nil || msg.ID != 55 {
+		t.Fatalf("slow upload with valid ctx = (%+v, %v)", msg, err)
+	}
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer shortCancel()
+	if _, err := rc.CreateMessage(shortCtx, 10, CreateMessageParams{
+		Files: []File{{Name: "slow.txt", Reader: strings.NewReader("payload"), Stream: true}},
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+}
+
+func TestPaginateMessagesAfterYieldsAscendingOrder(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		after := r.URL.Query().Get("after")
+		switch after {
+		case "10":
+			// Discord returns newest-to-oldest within each page.
+			_, _ = w.Write([]byte(`[{"id":"30","channel_id":"5"},{"id":"20","channel_id":"5"}]`))
+		case "30":
+			_, _ = w.Write([]byte(`[{"id":"50","channel_id":"5"},{"id":"40","channel_id":"5"}]`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	c := New("tok", WithBaseURL(srv.URL+"/api"))
+	var gotIDs []snowflake.ID
+	for msg, err := range c.PaginateMessages(context.Background(), 5, GetMessagesParams{After: 10, Limit: 2}) {
+		if err != nil {
+			t.Fatalf("PaginateMessages After error: %v", err)
+		}
+		gotIDs = append(gotIDs, msg.ID)
+	}
+	want := []snowflake.ID{20, 30, 40, 50}
+	if !slices.Equal(gotIDs, want) {
+		t.Fatalf("PaginateMessages(After) yielded %v, want ascending %v", gotIDs, want)
+	}
 }

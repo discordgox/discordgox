@@ -3,6 +3,7 @@ package rest
 import (
 	"context"
 	"iter"
+	"slices"
 
 	"github.com/discordgox/discordgox/snowflake"
 	"github.com/discordgox/discordgox/types"
@@ -62,7 +63,9 @@ func (c *Client) PaginateMessages(ctx context.Context, channelID snowflake.ID, p
 			if err != nil || len(items) == 0 {
 				return items, 0, err
 			}
-			return items, items[0].ID, nil
+			nextCursor := items[0].ID
+			slices.Reverse(items)
+			return items, nextCursor, nil
 		})
 	}
 	return paginateCursor(ctx, params.Before, limit, func(cursor snowflake.ID) ([]types.MessageData, snowflake.ID, error) {

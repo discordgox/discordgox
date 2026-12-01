@@ -21,8 +21,11 @@ import (
 	"github.com/discordgox/discordgox/types"
 )
 
+// Version is the semantic version of the discordgox module.
+const Version = "0.1.0"
+
 // DefaultUserAgent is the User-Agent header sent on REST requests unless overridden by WithUserAgent.
-const DefaultUserAgent = "DiscordBot (https://github.com/discordgox/discordgox, 0.1.0)"
+const DefaultUserAgent = "DiscordBot (https://github.com/discordgox/discordgox, " + Version + ")"
 
 // CustomAuth overrides the Client's default token for a single REST request.
 type CustomAuth struct {
@@ -212,6 +215,22 @@ func WithDisableRateLimiter(disable bool) ClientOption {
 	return func(c *Client) { c.disableRateLimiter = disable }
 }
 
+// WithRetryNonIdempotent allows retrying non-idempotent HTTP methods (such as POST
+// and PATCH) on transient network errors and 5xx responses. Disabled by default to
+// prevent duplicate side effects; 429 rate-limit retries always apply to all methods.
+func WithRetryNonIdempotent(enabled bool) ClientOption {
+	return func(c *Client) { c.retryNonIdempotent = enabled }
+}
+
+func isIdempotentMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
 // Client is a standalone, concurrency-safe Discord REST API v10 client.
 type Client struct {
 	CDN *CDN
@@ -229,13 +248,15 @@ type Client struct {
 	offset             time.Duration
 	globalRPS          int
 	rejectOnRateLimit  bool
+	retryNonIdempotent bool
 	onRateLimit        func(RateLimitInfo)
 	disableRateLimiter bool
 	limiter            *RateLimiter
 }
 
 // New constructs a new REST Client. Any accidental leading "Bot " or "Bearer "
-// prefix in token is normalized automatically.
+// prefix in token is normalized automatically. Callers should pass context deadlines
+// to Client.Do / endpoint calls to bound total request and upload durations.
 func New(token string, opts ...ClientOption) *Client {
 	authPrefix := "Bot"
 	cleanToken := strings.TrimSpace(token)
@@ -250,7 +271,9 @@ func New(token string, opts ...ClientOption) *Client {
 
 	var transport http.RoundTripper
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-		transport = dt.Clone()
+		cloned := dt.Clone()
+		cloned.ResponseHeaderTimeout = 30 * time.Second
+		transport = cloned
 	}
 
 	c := &Client{
@@ -261,7 +284,6 @@ func New(token string, opts ...ClientOption) *Client {
 		apiVersion: DefaultAPIVersion,
 		userAgent:  DefaultUserAgent,
 		httpClient: &http.Client{
-			Timeout:   15 * time.Second,
 			Transport: transport,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 10 {
@@ -302,6 +324,7 @@ func (c *Client) Limiter() *RateLimiter {
 }
 
 // Do executes a Discord REST Request with rate limiting, retries, and context cancellation.
+// Callers should bound total duration (especially for large uploads) using ctx.
 func (c *Client) Do(ctx context.Context, req Request, out any, opts ...RequestOption) error {
 	for _, opt := range opts {
 		if opt != nil {
@@ -399,7 +422,7 @@ func (c *Client) Do(ctx context.Context, req Request, out any, opts ...RequestOp
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if attempt < c.maxRetries && isTransientNetError(err) {
+			if (c.retryNonIdempotent || isIdempotentMethod(req.Route.Method)) && attempt < c.maxRetries && isTransientNetError(err) {
 				backoff := retryBackoff(attempt)
 				c.logger.Warn("rest transient network error, retrying", "method", req.Route.Method, "route", req.Route.BucketRoute, "attempt", attempt+1, "err", err)
 				if retryErr := prepareRetry(ctx, req.Files, useStreaming, backoff); retryErr != nil {
@@ -467,7 +490,7 @@ func (c *Client) Do(ctx context.Context, req Request, out any, opts ...RequestOp
 
 		lease.Release(resp.Header, resp.StatusCode, 0, false)
 
-		if isRetryableStatus(resp.StatusCode) && attempt < c.maxRetries {
+		if (c.retryNonIdempotent || isIdempotentMethod(req.Route.Method)) && isRetryableStatus(resp.StatusCode) && attempt < c.maxRetries {
 			backoff := retryBackoff(attempt)
 			c.logger.Warn("rest 5xx response, retrying", "status", resp.StatusCode, "route", req.Route.BucketRoute, "attempt", attempt+1)
 			if retryErr := prepareRetry(ctx, req.Files, useStreaming, backoff); retryErr != nil {
