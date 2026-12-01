@@ -2695,3 +2695,142 @@ func TestV10DispatchEventsAndStateCacheSync(t *testing.T) {
 		}
 	}
 }
+
+func TestClientJoinVoiceTimeoutSendsOp4Cleanup(t *testing.T) {
+	const guildID snowflake.ID = 8801
+	const channelID snowflake.ID = 8802
+
+	type op4Record struct {
+		GuildID   string  `json:"guild_id"`
+		ChannelID *string `json:"channel_id"`
+	}
+	op4Ch := make(chan op4Record, 4)
+
+	var mainSrv *httptest.Server
+	mainSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v10/gateway/bot":
+			w.Header().Set("Content-Type", "application/json")
+			_ = jsonv2.MarshalWrite(w, map[string]any{
+				"url":    "ws" + strings.TrimPrefix(mainSrv.URL, "http") + "/gateway",
+				"shards": 1,
+				"session_start_limit": map[string]any{
+					"total": 1000, "remaining": 999, "reset_after": 10000, "max_concurrency": 1,
+				},
+			})
+		case "/gateway":
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+
+			var buf bytes.Buffer
+			zenc, _ := zstd.NewWriter(&buf)
+			defer zenc.Close()
+			sendCh := make(chan any, 8)
+			sendCh <- map[string]any{"op": 10, "d": map[string]any{"heartbeat_interval": 2500}}
+
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+
+			go func() {
+				defer cancel()
+				for {
+					_, raw, err := conn.Read(ctx)
+					if err != nil {
+						return
+					}
+					var env struct {
+						Op types.GatewayOpcode `json:"op"`
+						D  op4Record           `json:"d"`
+					}
+					_ = jsonv2.Unmarshal(raw, &env)
+					switch env.Op {
+					case types.GatewayOpHeartbeat:
+						sendCh <- map[string]any{"op": 11}
+					case types.GatewayOpIdentify:
+						sendCh <- map[string]any{
+							"op": 0, "t": "READY", "s": 1,
+							"d": map[string]any{
+								"v": 10, "guilds": []any{}, "session_id": "s1",
+								"resume_gateway_url": "ws://" + r.Host + "/gateway",
+								"user":               map[string]any{"id": "1001", "username": "bot", "discriminator": "0", "bot": true},
+							},
+						}
+					case types.GatewayOpVoiceStateUpdate:
+						select {
+						case op4Ch <- env.D:
+						default:
+						}
+						// Intentionally do not send VOICE_STATE_UPDATE or VOICE_SERVER_UPDATE.
+					}
+				}
+			}()
+
+			for {
+				select {
+				case p := <-sendCh:
+					raw, _ := jsonv2.Marshal(p)
+					buf.Reset()
+					_, _ = zenc.Write(raw)
+					_ = zenc.Flush()
+					if err := conn.Write(ctx, websocket.MessageBinary, append([]byte(nil), buf.Bytes()...)); err != nil {
+						return
+					}
+				case <-ctx.Done():
+					return
+				}
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mainSrv.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	client, err := discord.New("Bot token",
+		discord.WithIntents(bitfield.IntentGuilds|bitfield.IntentGuildVoiceStates),
+		discord.WithRESTOptions(rest.WithBaseURL(mainSrv.URL+"/api")),
+		discord.WithInitialJitterFunc(func(time.Duration) time.Duration { return 0 }),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	_, err = client.JoinVoice(ctx, guildID, channelID, discord.JoinVoiceOptions{
+		Timeout: 120 * time.Millisecond,
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("JoinVoice error = %v, want context.DeadlineExceeded", err)
+	}
+
+	var first, second op4Record
+	select {
+	case first = <-op4Ch:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for initial Op 4")
+	}
+	select {
+	case second = <-op4Ch:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for cleanup Op 4 after JoinVoice timeout")
+	}
+
+	if first.ChannelID == nil || *first.ChannelID != channelID.String() {
+		t.Fatalf("initial Op 4 = %+v, want channel_id=%s", first, channelID)
+	}
+	if second.GuildID != guildID.String() || second.ChannelID != nil {
+		t.Fatalf("cleanup Op 4 = %+v, want guild_id=%s channel_id=null", second, guildID)
+	}
+
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	assertNoLibraryGoroutineLeaks(t)
+}

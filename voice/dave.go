@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"slices"
 	"sync"
 
 	"github.com/discordgox/discordgox/snowflake"
@@ -24,6 +23,8 @@ const (
 	MediaAudio uint8 = 0
 	// MediaVideo identifies a video media stream in DAVE operations.
 	MediaVideo uint8 = 1
+	// DAVECodecOpus identifies the Opus codec passed to DAVEEngine.AssignSSRCToCodec.
+	DAVECodecOpus uint8 = 1
 )
 
 // IsDAVEFrame reports whether packet ends with the 2-byte DAVE magic marker 0xFAFA.
@@ -68,11 +69,15 @@ type DAVEEngine interface {
 	MaxProtocolVersion() int
 	Reinit(protocolVersion int, userID, channelID snowflake.ID) (keyPackage []byte, err error)
 	Reset() error
+	Close() error
 	Ready() bool
 	CanEncrypt() bool
 	CanPassthrough(userID snowflake.ID) bool
 	SetPassthroughMode(enabled bool, expirySeconds int)
 	SetExternalSender(externalSender []byte) error
+	AddUser(userID snowflake.ID) error
+	RemoveUser(userID snowflake.ID)
+	AssignSSRCToCodec(ssrc uint32, codec uint8) error
 	ProcessProposals(opType uint8, proposals []byte, recognizedUserIDs []snowflake.ID) (commit, welcome []byte, err error)
 	ProcessCommit(commit []byte) error
 	ProcessWelcome(welcome []byte, recognizedUserIDs []snowflake.ID) error
@@ -80,6 +85,14 @@ type DAVEEngine interface {
 	ExecuteTransition(transitionID uint16) (bool, error)
 	EncryptAudio(opus []byte) ([]byte, error)
 	DecryptAudio(userID snowflake.ID, frame []byte) ([]byte, error)
+}
+
+// DAVEBufferEngine is an optional extension interface that DAVEEngine
+// implementations may satisfy to encrypt and decrypt into caller-provided
+// buffers without per-frame heap allocations.
+type DAVEBufferEngine interface {
+	EncryptAudioTo(dst, opus []byte) ([]byte, error)
+	DecryptAudioTo(dst []byte, userID snowflake.ID, frame []byte) ([]byte, error)
 }
 
 // DAVEOutbound carries protocol actions produced by DAVECoordinator that the
@@ -384,6 +397,12 @@ func (d *DAVECoordinator) recoverFromInvalidTransitionLocked(tid uint16) DAVEOut
 // Encrypt wraps an Opus frame with DAVE E2EE when active. Returns (nil, false, nil)
 // when DAVE expects outgoing frames to be dropped until key transition executes.
 func (d *DAVECoordinator) Encrypt(opus []byte) ([]byte, bool, error) {
+	return d.EncryptTo(nil, opus)
+}
+
+// EncryptTo wraps an Opus frame with DAVE E2EE using dst when the engine
+// implements DAVEBufferEngine, falling back to EncryptAudio otherwise.
+func (d *DAVECoordinator) EncryptTo(dst, opus []byte) ([]byte, bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -393,7 +412,15 @@ func (d *DAVECoordinator) Encrypt(opus []byte) ([]byte, bool, error) {
 	if !d.engine.CanEncrypt() {
 		return nil, false, nil
 	}
-	enc, err := d.engine.EncryptAudio(opus)
+	var (
+		enc []byte
+		err error
+	)
+	if be, ok := d.engine.(DAVEBufferEngine); ok {
+		enc, err = be.EncryptAudioTo(dst, opus)
+	} else {
+		enc, err = d.engine.EncryptAudio(opus)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -403,6 +430,12 @@ func (d *DAVECoordinator) Encrypt(opus []byte) ([]byte, bool, error) {
 // Decrypt unwraps an incoming DAVE media frame when active. When consecutive decryption
 // failures exceed failureTolerance after a transition, it emits an invalid-transition recovery DAVEOutbound.
 func (d *DAVECoordinator) Decrypt(userID snowflake.ID, frame []byte) ([]byte, bool, DAVEOutbound, error) {
+	return d.DecryptTo(nil, userID, frame)
+}
+
+// DecryptTo unwraps an incoming DAVE media frame using dst when the engine
+// implements DAVEBufferEngine, falling back to DecryptAudio otherwise.
+func (d *DAVECoordinator) DecryptTo(dst []byte, userID snowflake.ID, frame []byte) ([]byte, bool, DAVEOutbound, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -419,7 +452,15 @@ func (d *DAVECoordinator) Decrypt(userID snowflake.ID, frame []byte) ([]byte, bo
 		return frame, true, out, nil
 	}
 
-	plain, err := d.engine.DecryptAudio(userID, frame)
+	var (
+		plain []byte
+		err   error
+	)
+	if be, ok := d.engine.(DAVEBufferEngine); ok {
+		plain, err = be.DecryptAudioTo(dst, userID, frame)
+	} else {
+		plain, err = d.engine.DecryptAudio(userID, frame)
+	}
 	if err == nil {
 		d.consecutiveFailures = 0
 		return plain, true, out, nil
@@ -439,6 +480,45 @@ func (d *DAVECoordinator) Decrypt(userID snowflake.ID, frame []byte) ([]byte, bo
 	return nil, false, out, nil
 }
 
+// AddUser notifies the underlying DAVEEngine that userID joined the voice session.
+func (d *DAVECoordinator) AddUser(userID snowflake.ID) error {
+	if d == nil || userID == 0 {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.engine == nil {
+		return nil
+	}
+	return d.engine.AddUser(userID)
+}
+
+// RemoveUser notifies the underlying DAVEEngine that userID left the voice session.
+func (d *DAVECoordinator) RemoveUser(userID snowflake.ID) {
+	if d == nil || userID == 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.engine == nil {
+		return
+	}
+	d.engine.RemoveUser(userID)
+}
+
+// AssignSSRCToCodec binds an incoming or outgoing SSRC to codec on the DAVEEngine.
+func (d *DAVECoordinator) AssignSSRCToCodec(ssrc uint32, codec uint8) error {
+	if d == nil || ssrc == 0 {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.engine == nil {
+		return nil
+	}
+	return d.engine.AssignSSRCToCodec(ssrc, codec)
+}
+
 // Reset tears down the underlying DAVE session state.
 func (d *DAVECoordinator) Reset() error {
 	d.mu.Lock()
@@ -449,22 +529,36 @@ func (d *DAVECoordinator) Reset() error {
 	return d.engine.Reset()
 }
 
+// Close releases all resources held by the underlying DAVEEngine.
+func (d *DAVECoordinator) Close() error {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	clear(d.pendingTransitions)
+	if d.engine == nil {
+		return nil
+	}
+	return d.engine.Close()
+}
+
 func recognizedRoster(connected []snowflake.ID, self snowflake.ID) []snowflake.ID {
+	seen := make(map[snowflake.ID]struct{}, len(connected)+1)
 	out := make([]snowflake.ID, 0, len(connected)+1)
-	seenSelf := false
 	for _, id := range connected {
 		if id == 0 {
 			continue
 		}
-		if id == self {
-			seenSelf = true
-		}
-		if !slices.Contains(out, id) {
+		if _, exists := seen[id]; !exists {
+			seen[id] = struct{}{}
 			out = append(out, id)
 		}
 	}
-	if !seenSelf && self != 0 {
-		out = append(out, self)
+	if self != 0 {
+		if _, exists := seen[self]; !exists {
+			out = append(out, self)
+		}
 	}
 	return out
 }

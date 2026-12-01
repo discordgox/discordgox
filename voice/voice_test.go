@@ -208,12 +208,17 @@ func TestDAVECoordinatorLifecycleAndRecovery(t *testing.T) {
 }
 
 type mockDAVEEngine struct {
-	mu          sync.Mutex
-	maxVer      int
-	reinitCount int
-	ready       bool
-	canEncrypt  bool
-	decryptErr  error
+	mu           sync.Mutex
+	maxVer       int
+	reinitCount  int
+	closeCount   int
+	addedUsers   []snowflake.ID
+	removedUsers []snowflake.ID
+	assignedSSRC map[uint32]uint8
+	decryptCalls atomic.Int32
+	ready        bool
+	canEncrypt   bool
+	decryptErr   error
 }
 
 func (m *mockDAVEEngine) MaxProtocolVersion() int { return m.maxVer }
@@ -224,12 +229,38 @@ func (m *mockDAVEEngine) Reinit(protocolVersion int, _, _ snowflake.ID) ([]byte,
 	m.ready = true
 	return []byte("kp-" + string(rune('0'+m.reinitCount))), nil
 }
-func (m *mockDAVEEngine) Reset() error                     { return nil }
+func (m *mockDAVEEngine) Reset() error { return nil }
+func (m *mockDAVEEngine) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closeCount++
+	return nil
+}
 func (m *mockDAVEEngine) Ready() bool                      { return m.ready }
 func (m *mockDAVEEngine) CanEncrypt() bool                 { return m.canEncrypt }
 func (m *mockDAVEEngine) CanPassthrough(snowflake.ID) bool { return false }
 func (m *mockDAVEEngine) SetPassthroughMode(bool, int)     {}
 func (m *mockDAVEEngine) SetExternalSender([]byte) error   { return nil }
+func (m *mockDAVEEngine) AddUser(userID snowflake.ID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addedUsers = append(m.addedUsers, userID)
+	return nil
+}
+func (m *mockDAVEEngine) RemoveUser(userID snowflake.ID) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.removedUsers = append(m.removedUsers, userID)
+}
+func (m *mockDAVEEngine) AssignSSRCToCodec(ssrc uint32, codec uint8) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.assignedSSRC == nil {
+		m.assignedSSRC = make(map[uint32]uint8)
+	}
+	m.assignedSSRC[ssrc] = codec
+	return nil
+}
 func (m *mockDAVEEngine) ProcessProposals(uint8, []byte, []snowflake.ID) ([]byte, []byte, error) {
 	return []byte("commit-"), []byte("welcome"), nil
 }
@@ -246,6 +277,7 @@ func (m *mockDAVEEngine) EncryptAudio(opus []byte) ([]byte, error) {
 	return append([]byte("dave:"), opus...), nil
 }
 func (m *mockDAVEEngine) DecryptAudio(_ snowflake.ID, frame []byte) ([]byte, error) {
+	m.decryptCalls.Add(1)
 	if m.decryptErr != nil {
 		return nil, m.decryptErr
 	}
@@ -891,5 +923,592 @@ probeLoop:
 		}
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for recovered audio on udpSrv2")
+	}
+}
+
+func TestDAVEEngineLifecycleAndSSRCHooks(t *testing.T) {
+	t.Parallel()
+
+	udpServer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer udpServer.Close()
+
+	secretKey := make([]byte, 32)
+	if _, err := rand.Read(secretKey); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		buf := make([]byte, 128)
+		for {
+			n, addr, err := udpServer.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if n == voice.IPDiscoveryPacketSize && binary.BigEndian.Uint16(buf[0:2]) == 1 {
+				var resp [voice.IPDiscoveryPacketSize]byte
+				binary.BigEndian.PutUint16(resp[0:2], 2)
+				binary.BigEndian.PutUint16(resp[2:4], 70)
+				copy(resp[4:8], buf[4:8])
+				copy(resp[8:72], addr.IP.String())
+				binary.BigEndian.PutUint16(resp[72:74], uint16(addr.Port))
+				_, _ = udpServer.WriteToUDP(resp[:], addr)
+			}
+		}
+	}()
+
+	udpPort := udpServer.LocalAddr().(*net.UDPAddr).Port
+	wsConnCh := make(chan *websocket.Conn, 1)
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		wsConnCh <- conn
+
+		ctx := r.Context()
+		hello, _ := jsonv2.Marshal(map[string]any{"op": voice.OpHello, "d": map[string]any{"heartbeat_interval": 2000}})
+		_ = conn.Write(ctx, websocket.MessageText, hello)
+
+		for {
+			msgType, raw, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			if msgType != websocket.MessageText {
+				continue
+			}
+			var pkt voice.VoicePacket
+			if err := jsonv2.Unmarshal(raw, &pkt); err != nil {
+				continue
+			}
+			switch pkt.Op {
+			case voice.OpHeartbeat:
+				ack, _ := jsonv2.Marshal(map[string]any{"op": voice.OpHeartbeatACK, "d": nil})
+				_ = conn.Write(ctx, websocket.MessageText, ack)
+			case voice.OpIdentify:
+				ready, _ := jsonv2.Marshal(map[string]any{
+					"op": voice.OpReady,
+					"d": map[string]any{
+						"ssrc":  5555,
+						"ip":    "127.0.0.1",
+						"port":  udpPort,
+						"modes": []string{string(voice.EncryptionAEADAES256GCMRTPSize)},
+					},
+				})
+				_ = conn.Write(ctx, websocket.MessageText, ready)
+			case voice.OpSelectProtocol:
+				sd, _ := jsonv2.Marshal(voice.VoicePacket{
+					Op: voice.OpSessionDescription,
+					Data: mustJSON(t, voice.SessionDescriptionData{
+						Mode:                voice.EncryptionAEADAES256GCMRTPSize,
+						SecretKey:           voice.SecretKey(secretKey),
+						DaveProtocolVersion: 1,
+					}),
+				})
+				_ = conn.Write(ctx, websocket.MessageText, sd)
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	eng := &mockDAVEEngine{maxVer: 1, canEncrypt: true}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	vc := voice.NewConnection(voice.Config{
+		GuildID:    10,
+		ChannelID:  20,
+		UserID:     30,
+		SessionID:  "vsess",
+		Token:      "vtok",
+		Endpoint:   "ws" + strings.TrimPrefix(wsSrv.URL, "http"),
+		DAVEEngine: eng,
+	})
+	if err := vc.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	srvWS := <-wsConnCh
+	ccRaw, _ := jsonv2.Marshal(map[string]any{
+		"op": voice.OpClientsConnect,
+		"d":  map[string]any{"user_ids": []string{"400", "401"}},
+	})
+	_ = srvWS.Write(ctx, websocket.MessageText, ccRaw)
+
+	spRaw, _ := jsonv2.Marshal(map[string]any{
+		"op": voice.OpSpeaking,
+		"d":  map[string]any{"user_id": "400", "ssrc": 7788, "speaking": 1},
+	})
+	_ = srvWS.Write(ctx, websocket.MessageText, spRaw)
+
+	dcRaw, _ := jsonv2.Marshal(map[string]any{
+		"op": voice.OpClientDisconnect,
+		"d":  map[string]any{"user_id": "401"},
+	})
+	_ = srvWS.Write(ctx, websocket.MessageText, dcRaw)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		eng.mu.Lock()
+		done := len(eng.addedUsers) >= 2 && eng.assignedSSRC[7788] == voice.DAVECodecOpus && eng.assignedSSRC[5555] == voice.DAVECodecOpus && len(eng.removedUsers) >= 1
+		eng.mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	_ = vc.Close(context.Background())
+
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if eng.closeCount != 1 {
+		t.Fatalf("DAVEEngine.Close count = %d, want 1", eng.closeCount)
+	}
+	if len(eng.addedUsers) < 2 || eng.addedUsers[0] != 400 || eng.addedUsers[1] != 401 {
+		t.Fatalf("AddUser calls = %v, want [400 401]", eng.addedUsers)
+	}
+	if eng.assignedSSRC[7788] != voice.DAVECodecOpus || eng.assignedSSRC[5555] != voice.DAVECodecOpus {
+		t.Fatalf("AssignSSRCToCodec calls = %v, want SSRC 5555 & 7788 -> DAVECodecOpus", eng.assignedSSRC)
+	}
+	if len(eng.removedUsers) != 1 || eng.removedUsers[0] != 401 {
+		t.Fatalf("RemoveUser calls = %v, want [401]", eng.removedUsers)
+	}
+}
+
+func TestVoiceUnknownSSRCDoesNotTriggerDAVERecovery(t *testing.T) {
+	t.Parallel()
+
+	udpServer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer udpServer.Close()
+
+	secretKey := make([]byte, 32)
+	if _, err := rand.Read(secretKey); err != nil {
+		t.Fatal(err)
+	}
+	srvCipher, err := voice.NewAES256GCMRTPCipher(secretKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clientAddrCh := make(chan *net.UDPAddr, 1)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := udpServer.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if n == voice.IPDiscoveryPacketSize && binary.BigEndian.Uint16(buf[0:2]) == 1 {
+				var resp [voice.IPDiscoveryPacketSize]byte
+				binary.BigEndian.PutUint16(resp[0:2], 2)
+				binary.BigEndian.PutUint16(resp[2:4], 70)
+				copy(resp[4:8], buf[4:8])
+				copy(resp[8:72], addr.IP.String())
+				binary.BigEndian.PutUint16(resp[72:74], uint16(addr.Port))
+				_, _ = udpServer.WriteToUDP(resp[:], addr)
+				select {
+				case clientAddrCh <- addr:
+				default:
+				}
+			}
+		}
+	}()
+
+	udpPort := udpServer.LocalAddr().(*net.UDPAddr).Port
+	wsConnCh := make(chan *websocket.Conn, 1)
+	var invalidTransitionCount atomic.Int32
+	transitionReadyCh := make(chan uint16, 1)
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		wsConnCh <- conn
+
+		ctx := r.Context()
+		hello, _ := jsonv2.Marshal(map[string]any{"op": voice.OpHello, "d": map[string]any{"heartbeat_interval": 2000}})
+		_ = conn.Write(ctx, websocket.MessageText, hello)
+
+		for {
+			msgType, raw, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			if msgType != websocket.MessageText {
+				continue
+			}
+			var pkt voice.VoicePacket
+			if err := jsonv2.Unmarshal(raw, &pkt); err != nil {
+				continue
+			}
+			switch pkt.Op {
+			case voice.OpHeartbeat:
+				ack, _ := jsonv2.Marshal(map[string]any{"op": voice.OpHeartbeatACK, "d": nil})
+				_ = conn.Write(ctx, websocket.MessageText, ack)
+			case voice.OpIdentify:
+				ready, _ := jsonv2.Marshal(map[string]any{
+					"op": voice.OpReady,
+					"d": map[string]any{
+						"ssrc":  5555,
+						"ip":    "127.0.0.1",
+						"port":  udpPort,
+						"modes": []string{string(voice.EncryptionAEADAES256GCMRTPSize)},
+					},
+				})
+				_ = conn.Write(ctx, websocket.MessageText, ready)
+			case voice.OpSelectProtocol:
+				sd, _ := jsonv2.Marshal(voice.VoicePacket{
+					Op: voice.OpSessionDescription,
+					Data: mustJSON(t, voice.SessionDescriptionData{
+						Mode:                voice.EncryptionAEADAES256GCMRTPSize,
+						SecretKey:           voice.SecretKey(secretKey),
+						DaveProtocolVersion: 1,
+					}),
+				})
+				_ = conn.Write(ctx, websocket.MessageText, sd)
+			case voice.OpDaveTransitionReady:
+				var tr voice.DaveTransitionReadyData
+				if err := jsonv2.Unmarshal(pkt.Data, &tr); err == nil {
+					select {
+					case transitionReadyCh <- tr.TransitionID:
+					default:
+					}
+				}
+			case voice.OpDaveMLSInvalidCommitWelcome:
+				invalidTransitionCount.Add(1)
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	eng := &mockDAVEEngine{
+		maxVer:     1,
+		canEncrypt: true,
+		decryptErr: errors.New("corrupted key"),
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	vc := voice.NewConnection(voice.Config{
+		GuildID:              10,
+		ChannelID:            20,
+		UserID:               30,
+		SessionID:            "vsess",
+		Token:                "vtok",
+		Endpoint:             "ws" + strings.TrimPrefix(wsSrv.URL, "http"),
+		DAVEEngine:           eng,
+		DAVEFailureTolerance: 2,
+	})
+	if err := vc.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = vc.Close(context.Background()) }()
+
+	srvWS := <-wsConnCh
+	// Prepare and execute transition 7 so lastTransitionID is populated on DAVECoordinator.
+	prep, _ := jsonv2.Marshal(map[string]any{
+		"op": voice.OpDavePrepareTransition,
+		"d":  map[string]any{"transition_id": 7, "protocol_version": 1},
+	})
+	_ = srvWS.Write(ctx, websocket.MessageText, prep)
+	<-transitionReadyCh
+
+	execMsg, _ := jsonv2.Marshal(map[string]any{
+		"op": voice.OpDaveExecuteTransition,
+		"d":  map[string]any{"transition_id": 7},
+	})
+	_ = srvWS.Write(ctx, websocket.MessageText, execMsg)
+
+	// Send 100 RTP packets carrying DAVE magic marker from an unmapped SSRC (88888).
+	clientAddr := <-clientAddrCh
+	for i := range 100 {
+		hdr := voice.NewOpusRTPHeader(uint16(i+1), uint32((i+1)*960), 88888).Encode()
+		davePayload := []byte{0x01, 0x02, 0xFA, 0xFA}
+		pkt, err := srvCipher.SealRTP(nil, hdr, davePayload, uint32(i+1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = udpServer.WriteToUDP(pkt, clientAddr)
+	}
+
+	// Ensure mapped SSRC packets still arrive once OpSpeaking maps SSRC 99999.
+	eng.mu.Lock()
+	eng.decryptErr = nil
+	eng.mu.Unlock()
+	spRaw, _ := jsonv2.Marshal(map[string]any{
+		"op": voice.OpSpeaking,
+		"d":  map[string]any{"user_id": "999", "ssrc": 99999, "speaking": 1},
+	})
+	_ = srvWS.Write(ctx, websocket.MessageText, spRaw)
+	time.Sleep(25 * time.Millisecond)
+
+	hdrKnown := voice.NewOpusRTPHeader(200, 192000, 99999).Encode()
+	pktKnown, err := srvCipher.SealRTP(nil, hdrKnown, []byte("dave:hello"), 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = udpServer.WriteToUDP(pktKnown, clientAddr)
+
+	select {
+	case rx := <-vc.Packets():
+		if rx.UserID != 999 || string(rx.Opus) != "hello" {
+			t.Fatalf("unexpected mapped audio packet: %+v", rx)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for mapped SSRC audio after unmapped burst")
+	}
+
+	if invalidTransitionCount.Load() != 0 {
+		t.Fatalf("unmapped SSRC triggered %d OpDaveMLSInvalidCommitWelcome messages, want 0", invalidTransitionCount.Load())
+	}
+	if calls := eng.decryptCalls.Load(); calls != 1 {
+		t.Fatalf("DecryptAudio calls = %d, want 1 (only mapped SSRC)", calls)
+	}
+}
+
+func TestVoiceReconnectBackoffResetsAfterReady(t *testing.T) {
+	t.Parallel()
+
+	udpServer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer udpServer.Close()
+
+	secretKey := make([]byte, 32)
+	if _, err := rand.Read(secretKey); err != nil {
+		t.Fatal(err)
+	}
+	srvCipher, err := voice.NewAES256GCMRTPCipher(secretKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readyPingCh := make(chan struct{}, 8)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := udpServer.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			pkt := buf[:n]
+			if n == voice.IPDiscoveryPacketSize && binary.BigEndian.Uint16(pkt[0:2]) == 1 {
+				var resp [voice.IPDiscoveryPacketSize]byte
+				binary.BigEndian.PutUint16(resp[0:2], 2)
+				binary.BigEndian.PutUint16(resp[2:4], 70)
+				copy(resp[4:8], pkt[4:8])
+				copy(resp[8:72], addr.IP.String())
+				binary.BigEndian.PutUint16(resp[72:74], uint16(addr.Port))
+				_, _ = udpServer.WriteToUDP(resp[:], addr)
+				continue
+			}
+			if n > 12 && (pkt[0]>>6) == 2 {
+				if _, err := srvCipher.OpenRTP(pkt); err == nil {
+					select {
+					case readyPingCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+	}()
+
+	udpPort := udpServer.LocalAddr().(*net.UDPAddr).Port
+	var identCount atomic.Int32
+	wsConns := make(chan *websocket.Conn, 8)
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		select {
+		case wsConns <- conn:
+		default:
+		}
+
+		ctx := r.Context()
+		hello, _ := jsonv2.Marshal(map[string]any{"op": voice.OpHello, "d": map[string]any{"heartbeat_interval": 2000}})
+		_ = conn.Write(ctx, websocket.MessageText, hello)
+
+		for {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var pkt voice.VoicePacket
+			if err := jsonv2.Unmarshal(raw, &pkt); err != nil {
+				continue
+			}
+			switch pkt.Op {
+			case voice.OpHeartbeat:
+				ack, _ := jsonv2.Marshal(map[string]any{"op": voice.OpHeartbeatACK, "d": nil})
+				_ = conn.Write(ctx, websocket.MessageText, ack)
+			case voice.OpIdentify:
+				identCount.Add(1)
+				ready, _ := jsonv2.Marshal(map[string]any{
+					"op": voice.OpReady,
+					"d": map[string]any{
+						"ssrc":  5555,
+						"ip":    "127.0.0.1",
+						"port":  udpPort,
+						"modes": []string{string(voice.EncryptionAEADAES256GCMRTPSize)},
+					},
+				})
+				_ = conn.Write(ctx, websocket.MessageText, ready)
+			case voice.OpSelectProtocol:
+				sd, _ := jsonv2.Marshal(voice.VoicePacket{
+					Op: voice.OpSessionDescription,
+					Data: mustJSON(t, voice.SessionDescriptionData{
+						Mode:      voice.EncryptionAEADAES256GCMRTPSize,
+						SecretKey: voice.SecretKey(secretKey),
+					}),
+				})
+				_ = conn.Write(ctx, websocket.MessageText, sd)
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+
+	vc := voice.NewConnection(voice.Config{
+		GuildID:   10,
+		ChannelID: 20,
+		UserID:    30,
+		SessionID: "vsess",
+		Token:     "vtok",
+		Endpoint:  "ws" + strings.TrimPrefix(wsSrv.URL, "http"),
+	})
+	if err := vc.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = vc.Close(context.Background()) }()
+
+	start := time.Now()
+	// Trigger 3 disconnect/reconnect cycles after reaching StatusReady.
+	// With wasReady resetting attempt=0, each reconnect waits base 1s (~3s total).
+	// Without reset, 3 cycles would grow exponentially to 1s + 2s + 4s = 7s.
+	for cycle := range 3 {
+		for vc.SendOpus([]byte("ping")) != nil {
+			if ctx.Err() != nil {
+				t.Fatalf("timeout before ready on cycle %d", cycle)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		select {
+		case <-readyPingCh:
+		case <-ctx.Done():
+			t.Fatalf("timeout waiting for UDP ping on cycle %d", cycle)
+		}
+		conn := <-wsConns
+		_ = conn.Close(websocket.StatusServiceRestart, "forced drop")
+
+		targetIdent := int32(cycle + 2)
+		for identCount.Load() < targetIdent {
+			if ctx.Err() != nil {
+				t.Fatalf("timeout waiting for reconnect #%d", targetIdent)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+	if elapsed := time.Since(start); elapsed >= 5500*time.Millisecond {
+		t.Fatalf("3 post-ready reconnect cycles took %v, expected < 5.5s (backoff should reset after Ready)", elapsed)
+	}
+}
+
+type noopDAVEBufferEngine struct{}
+
+func (noopDAVEBufferEngine) MaxProtocolVersion() int { return 1 }
+func (noopDAVEBufferEngine) Reinit(int, snowflake.ID, snowflake.ID) ([]byte, error) {
+	return nil, nil
+}
+func (noopDAVEBufferEngine) Reset() error                          { return nil }
+func (noopDAVEBufferEngine) Close() error                          { return nil }
+func (noopDAVEBufferEngine) Ready() bool                           { return true }
+func (noopDAVEBufferEngine) CanEncrypt() bool                      { return true }
+func (noopDAVEBufferEngine) CanPassthrough(snowflake.ID) bool      { return false }
+func (noopDAVEBufferEngine) SetPassthroughMode(bool, int)          {}
+func (noopDAVEBufferEngine) SetExternalSender([]byte) error        { return nil }
+func (noopDAVEBufferEngine) AddUser(snowflake.ID) error            { return nil }
+func (noopDAVEBufferEngine) RemoveUser(snowflake.ID)               {}
+func (noopDAVEBufferEngine) AssignSSRCToCodec(uint32, uint8) error { return nil }
+func (noopDAVEBufferEngine) ProcessProposals(uint8, []byte, []snowflake.ID) ([]byte, []byte, error) {
+	return nil, nil, nil
+}
+func (noopDAVEBufferEngine) ProcessCommit([]byte) error                  { return nil }
+func (noopDAVEBufferEngine) ProcessWelcome([]byte, []snowflake.ID) error { return nil }
+func (noopDAVEBufferEngine) PrepareTransition(uint16, int) error         { return nil }
+func (noopDAVEBufferEngine) ExecuteTransition(uint16) (bool, error)      { return true, nil }
+func (noopDAVEBufferEngine) EncryptAudio(opus []byte) ([]byte, error)    { return opus, nil }
+func (noopDAVEBufferEngine) DecryptAudio(_ snowflake.ID, b []byte) ([]byte, error) {
+	return b, nil
+}
+func (noopDAVEBufferEngine) EncryptAudioTo(dst, opus []byte) ([]byte, error) {
+	return append(dst[:0], opus...), nil
+}
+func (noopDAVEBufferEngine) DecryptAudioTo(dst []byte, _ snowflake.ID, frame []byte) ([]byte, error) {
+	return append(dst[:0], frame...), nil
+}
+
+func TestDAVECoordinatorBufferEngineZeroAlloc(t *testing.T) {
+	coord, _, err := voice.NewDAVECoordinator(1, 100, 200, noopDAVEBufferEngine{}, 36)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opus := []byte{0x01, 0x02, 0x03, 0x04}
+	encBuf := make([]byte, 0, 128)
+	decBuf := make([]byte, 0, 128)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		enc, send, eerr := coord.EncryptTo(encBuf[:0], opus)
+		if eerr != nil || !send {
+			t.Fatalf("EncryptTo: send=%v err=%v", send, eerr)
+		}
+		encBuf = enc
+		plain, ok, _, derr := coord.DecryptTo(decBuf[:0], 300, enc)
+		if derr != nil || !ok {
+			t.Fatalf("DecryptTo: ok=%v err=%v", ok, derr)
+		}
+		decBuf = plain
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op with DAVEBufferEngine, got %v", allocs)
+	}
+}
+
+func BenchmarkDAVECoordinatorBufferEngine(b *testing.B) {
+	coord, _, err := voice.NewDAVECoordinator(1, 100, 200, noopDAVEBufferEngine{}, 36)
+	if err != nil {
+		b.Fatal(err)
+	}
+	opus := make([]byte, 160)
+	encBuf := make([]byte, 0, 256)
+	decBuf := make([]byte, 0, 256)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		enc, send, eerr := coord.EncryptTo(encBuf[:0], opus)
+		if eerr != nil || !send {
+			b.Fatal(eerr)
+		}
+		encBuf = enc
+		plain, ok, _, derr := coord.DecryptTo(decBuf[:0], 300, enc)
+		if derr != nil || !ok {
+			b.Fatal(derr)
+		}
+		decBuf = plain
 	}
 }

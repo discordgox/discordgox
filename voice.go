@@ -204,6 +204,12 @@ func (c *Client) JoinVoice(ctx context.Context, guildID, channelID Snowflake, op
 	select {
 	case <-bothReady:
 	case <-waitCtx.Done():
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		_ = c.Gateway.SendToGuild(cleanupCtx, guildID, types.GatewayOpVoiceStateUpdate, voiceStateUpdatePayload{
+			GuildID:   guildID,
+			ChannelID: option.Null[Snowflake](),
+		})
 		return nil, waitCtx.Err()
 	}
 

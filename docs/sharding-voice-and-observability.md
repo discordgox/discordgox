@@ -69,6 +69,15 @@ _ = vc.SendSilence(ctx, 5)
 
 Discord voice channels enforce E2EE (DAVE, RFC 9420 MLS). Package `voice` implements the Discord binary frame parser (`ParseServerBinaryFrame`, `BuildClientBinaryFrame`), `DAVECoordinator` transition state machine, ULEB128 framing, and `voice.DAVEEngine` interface, **but the core module has no built-in MLS cryptographic engine** (`CGO_ENABLED=0` constraint). Without supplying a concrete `JoinVoiceOptions.DAVEEngine` (such as a future `voice/dave` sub-module), live Discord voice servers close the voice connection with code `4017`.
 
+`voice.DAVEEngine` includes lifecycle and participant/SSRC tracking hooks driven automatically by `voice.Connection`:
+
+- `Close() error` — invoked once when `Connection.Close` shuts down the voice session permanently (`Reset()` remains used between reconnects).
+- `AddUser(userID snowflake.ID) error` — invoked on `OpClientsConnect` (and synced on media activation).
+- `RemoveUser(userID snowflake.ID)` — invoked on `OpClientDisconnect`.
+- `AssignSSRCToCodec(ssrc uint32, codec uint8) error` — invoked on `OpSpeaking` and media activation (`voice.DAVECodecOpus`).
+
+Engines may additionally implement the optional `voice.DAVEBufferEngine` extension interface (`EncryptAudioTo(dst, opus []byte)` and `DecryptAudioTo(dst []byte, userID snowflake.ID, frame []byte)`) so `DAVECoordinator` reuses caller-provided buffers on the 20ms media path with zero heap allocations. Existing `DAVEEngine` implementations migrating from pre-release drafts only need to add `Close`, `AddUser`, `RemoveUser`, and `AssignSSRCToCodec` (and optionally implement `DAVEBufferEngine`).
+
 ## Observability (`metrics` and `slog`)
 
 Structured logging uses Go stdlib `*slog.Logger` passed via `WithLogger` (`slog.New(slog.DiscardHandler)` by default).

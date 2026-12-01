@@ -142,12 +142,14 @@ type Connection struct {
 	mode          EncryptionMode
 	cipher        PacketCipher
 	dave          *DAVECoordinator
+	daveCloseOnce sync.Once
 	ssrc          uint32
 	sequence      uint16
 	timestamp     uint32
 	nonce         uint32
 	speaking      bool
 	sendBuf       []byte
+	daveEncBuf    []byte
 
 	stateMu        sync.RWMutex
 	ssrcToUser     map[uint32]snowflake.ID
@@ -183,6 +185,7 @@ func NewConnection(cfg Config) *Connection {
 		connectedUsers: make(map[snowflake.ID]struct{}),
 		packetsCh:      make(chan ReceivedAudio, cfg.PacketBuffer),
 		sendBuf:        make([]byte, 0, 1500),
+		daveEncBuf:     make([]byte, 0, 1500),
 	}
 }
 
@@ -276,7 +279,7 @@ func (c *Connection) triggerFreshReconnect(reason string) {
 		sessCancel()
 	}
 
-	c.closeMedia()
+	c.closeMedia(false)
 	if conn := c.currentWS(); conn != nil {
 		_ = conn.Close(websocket.StatusGoingAway, reason)
 	}
@@ -375,7 +378,7 @@ func (c *Connection) Close(ctx context.Context) error {
 		})
 	}
 
-	c.closeMedia()
+	c.closeMedia(cancel == nil)
 	if conn := c.currentWS(); conn != nil {
 		_ = conn.Close(websocket.StatusNormalClosure, "client closed voice")
 	}
@@ -427,13 +430,16 @@ func (c *Connection) SendOpus(opus []byte) error {
 
 	payload := opus
 	if c.dave != nil {
-		enc, send, err := c.dave.Encrypt(opus)
+		enc, send, err := c.dave.EncryptTo(c.daveEncBuf[:0], opus)
 		if err != nil {
 			return err
 		}
 		if !send {
 			// Dropped intentionally until DAVE key transition executes.
 			return nil
+		}
+		if len(enc) > 0 && (len(opus) == 0 || &enc[0] != &opus[0]) {
+			c.daveEncBuf = enc
 		}
 		payload = enc
 	}
@@ -478,7 +484,7 @@ func (c *Connection) SendSilence(ctx context.Context, count int) error {
 
 func (c *Connection) runLoop(ctx context.Context) {
 	defer c.doneOnce.Do(func() {
-		c.closeMedia()
+		c.closeMedia(true)
 		close(c.packetsCh)
 		close(c.done)
 	})
@@ -698,63 +704,103 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 
 		case OpSpeaking:
 			var sp SpeakingData
-			if err := jsonv2.Unmarshal(pkt.Data, &sp); err == nil {
-				if uid, ok := sp.UserID.Unwrap(); ok && uid != 0 && sp.SSRC != 0 {
-					c.stateMu.Lock()
-					c.ssrcToUser[sp.SSRC] = uid
-					c.stateMu.Unlock()
+			if err := jsonv2.Unmarshal(pkt.Data, &sp); err != nil {
+				c.logger.Warn("malformed voice OpSpeaking payload", "err", err)
+				continue
+			}
+			if uid, ok := sp.UserID.Unwrap(); ok && uid != 0 && sp.SSRC != 0 {
+				c.stateMu.Lock()
+				c.ssrcToUser[sp.SSRC] = uid
+				c.stateMu.Unlock()
+				if dave := c.currentDAVE(); dave != nil {
+					if err := dave.AssignSSRCToCodec(sp.SSRC, DAVECodecOpus); err != nil {
+						c.logger.Warn("DAVE assign SSRC codec failed", "ssrc", sp.SSRC, "user_id", uid, "err", err)
+					}
 				}
 			}
 
 		case OpClientsConnect:
 			var cc ClientsConnectData
-			if err := jsonv2.Unmarshal(pkt.Data, &cc); err == nil {
-				c.stateMu.Lock()
-				for _, id := range cc.UserIDs {
+			if err := jsonv2.Unmarshal(pkt.Data, &cc); err != nil {
+				c.logger.Warn("malformed voice OpClientsConnect payload", "err", err)
+				continue
+			}
+			c.stateMu.Lock()
+			for _, id := range cc.UserIDs {
+				if id != 0 {
 					c.connectedUsers[id] = struct{}{}
 				}
-				c.stateMu.Unlock()
+			}
+			c.stateMu.Unlock()
+			if dave := c.currentDAVE(); dave != nil {
+				for _, id := range cc.UserIDs {
+					if id == 0 {
+						continue
+					}
+					if err := dave.AddUser(id); err != nil {
+						c.logger.Warn("DAVE add user failed", "user_id", id, "err", err)
+					}
+				}
 			}
 
 		case OpClientDisconnect:
 			var dc ClientDisconnectData
-			if err := jsonv2.Unmarshal(pkt.Data, &dc); err == nil {
-				c.stateMu.Lock()
-				delete(c.connectedUsers, dc.UserID)
-				for ssrc, uid := range c.ssrcToUser {
-					if uid == dc.UserID {
-						delete(c.ssrcToUser, ssrc)
-					}
+			if err := jsonv2.Unmarshal(pkt.Data, &dc); err != nil {
+				c.logger.Warn("malformed voice OpClientDisconnect payload", "err", err)
+				continue
+			}
+			c.stateMu.Lock()
+			delete(c.connectedUsers, dc.UserID)
+			for ssrc, uid := range c.ssrcToUser {
+				if uid == dc.UserID {
+					delete(c.ssrcToUser, ssrc)
 				}
-				c.stateMu.Unlock()
+			}
+			c.stateMu.Unlock()
+			if dave := c.currentDAVE(); dave != nil {
+				dave.RemoveUser(dc.UserID)
 			}
 
 		case OpDavePrepareTransition:
 			var d DavePrepareTransitionData
-			if err := jsonv2.Unmarshal(pkt.Data, &d); err == nil {
-				if dave := c.currentDAVE(); dave != nil {
-					if out, err := dave.PrepareTransition(d); err == nil {
-						c.dispatchDAVEOutbound(sessCtx, ws, out)
-					}
+			if err := jsonv2.Unmarshal(pkt.Data, &d); err != nil {
+				c.logger.Warn("malformed DAVE prepare transition payload", "op", OpDavePrepareTransition, "err", err)
+				continue
+			}
+			if dave := c.currentDAVE(); dave != nil {
+				out, err := dave.PrepareTransition(d)
+				if err != nil {
+					c.logger.Warn("DAVE prepare transition failed", "op", OpDavePrepareTransition, "transition_id", d.TransitionID, "protocol_version", d.ProtocolVersion, "err", err)
+					continue
 				}
+				c.dispatchDAVEOutbound(sessCtx, ws, out)
 			}
 
 		case OpDaveExecuteTransition:
 			var d DaveExecuteTransitionData
-			if err := jsonv2.Unmarshal(pkt.Data, &d); err == nil {
-				if dave := c.currentDAVE(); dave != nil {
-					_, _ = dave.ExecuteTransition(d.TransitionID)
+			if err := jsonv2.Unmarshal(pkt.Data, &d); err != nil {
+				c.logger.Warn("malformed DAVE execute transition payload", "op", OpDaveExecuteTransition, "err", err)
+				continue
+			}
+			if dave := c.currentDAVE(); dave != nil {
+				if _, err := dave.ExecuteTransition(d.TransitionID); err != nil {
+					c.logger.Warn("DAVE execute transition failed", "op", OpDaveExecuteTransition, "transition_id", d.TransitionID, "err", err)
 				}
 			}
 
 		case OpDavePrepareEpoch:
 			var d DavePrepareEpochData
-			if err := jsonv2.Unmarshal(pkt.Data, &d); err == nil {
-				if dave := c.currentDAVE(); dave != nil {
-					if out, err := dave.PrepareEpoch(d); err == nil {
-						c.dispatchDAVEOutbound(sessCtx, ws, out)
-					}
+			if err := jsonv2.Unmarshal(pkt.Data, &d); err != nil {
+				c.logger.Warn("malformed DAVE prepare epoch payload", "op", OpDavePrepareEpoch, "err", err)
+				continue
+			}
+			if dave := c.currentDAVE(); dave != nil {
+				out, err := dave.PrepareEpoch(d)
+				if err != nil {
+					c.logger.Warn("DAVE prepare epoch failed", "op", OpDavePrepareEpoch, "epoch", d.Epoch, "protocol_version", d.ProtocolVersion, "err", err)
+					continue
 				}
+				c.dispatchDAVEOutbound(sessCtx, ws, out)
 			}
 		}
 	}
@@ -854,6 +900,14 @@ func (c *Connection) activateMedia(ctx context.Context, ws *websocket.Conn, desc
 		return err
 	}
 
+	c.mediaMu.Lock()
+	prevDave := c.dave
+	localSSRC := c.ssrc
+	c.mediaMu.Unlock()
+	if prevDave != nil {
+		_ = prevDave.Reset()
+	}
+
 	var dave *DAVECoordinator
 	if c.cfg.DAVEEngine != nil {
 		var kp []byte
@@ -866,6 +920,31 @@ func (c *Connection) activateMedia(ctx context.Context, ws *websocket.Conn, desc
 		)
 		if err != nil {
 			return fmt.Errorf("voice: init DAVE session: %w", err)
+		}
+		c.stateMu.RLock()
+		users := make([]snowflake.ID, 0, len(c.connectedUsers))
+		for uid := range c.connectedUsers {
+			users = append(users, uid)
+		}
+		ssrcs := make([]uint32, 0, len(c.ssrcToUser))
+		for ssrc := range c.ssrcToUser {
+			ssrcs = append(ssrcs, ssrc)
+		}
+		c.stateMu.RUnlock()
+		for _, uid := range users {
+			if aerr := dave.AddUser(uid); aerr != nil {
+				c.logger.Warn("DAVE add connected user failed", "user_id", uid, "err", aerr)
+			}
+		}
+		if localSSRC != 0 {
+			if aerr := dave.AssignSSRCToCodec(localSSRC, DAVECodecOpus); aerr != nil {
+				c.logger.Warn("DAVE assign local SSRC codec failed", "ssrc", localSSRC, "err", aerr)
+			}
+		}
+		for _, ssrc := range ssrcs {
+			if aerr := dave.AssignSSRCToCodec(ssrc, DAVECodecOpus); aerr != nil {
+				c.logger.Warn("DAVE assign remote SSRC codec failed", "ssrc", ssrc, "err", aerr)
+			}
 		}
 		if len(kp) > 0 {
 			_ = c.writeBinary(ctx, ws, OpDaveMLSKeyPackage, kp)
@@ -1018,6 +1097,7 @@ func (c *Connection) udpReadLoop(ctx context.Context, ws *websocket.Conn, udp ne
 	}()
 
 	buf := make([]byte, 4096)
+	daveDecBuf := make([]byte, 0, 1500)
 	for {
 		n, err := udp.Read(buf)
 		if err != nil {
@@ -1033,7 +1113,7 @@ func (c *Connection) udpReadLoop(ctx context.Context, ws *websocket.Conn, udp ne
 				return
 			}
 			c.logger.Warn("voice UDP read error, triggering reconnect", "guild_id", c.cfg.GuildID, "err", err)
-			c.closeMedia()
+			c.closeMedia(false)
 			_ = ws.Close(websocket.StatusGoingAway, "udp read error")
 			return
 		}
@@ -1056,13 +1136,19 @@ func (c *Connection) udpReadLoop(ctx context.Context, ws *websocket.Conn, udp ne
 
 		payload := rtpPkt.Payload
 		if dave != nil {
-			plain, ok, out, derr := dave.Decrypt(uid, payload)
+			if uid == 0 {
+				continue
+			}
+			plain, ok, out, derr := dave.DecryptTo(daveDecBuf[:0], uid, payload)
 			if derr != nil {
 				c.logger.Warn("DAVE decrypt failed", "ssrc", rtpPkt.SSRC, "err", derr)
 			}
 			c.dispatchDAVEOutbound(ctx, ws, out)
 			if !ok {
 				continue
+			}
+			if len(plain) > 0 && (len(payload) == 0 || &plain[0] != &payload[0]) {
+				daveDecBuf = plain
 			}
 			payload = plain
 		}
@@ -1193,7 +1279,7 @@ func (c *Connection) currentDAVE() *DAVECoordinator {
 	return c.dave
 }
 
-func (c *Connection) closeMedia() {
+func (c *Connection) closeMedia(permanent bool) {
 	c.mediaMu.Lock()
 	cancel := c.udpLoopCancel
 	c.udpLoopCancel = nil
@@ -1210,7 +1296,15 @@ func (c *Connection) closeMedia() {
 	if udp != nil {
 		_ = udp.Close()
 	}
-	if dave != nil {
+	if permanent {
+		c.daveCloseOnce.Do(func() {
+			if dave != nil {
+				_ = dave.Close()
+			} else if c.cfg.DAVEEngine != nil {
+				_ = c.cfg.DAVEEngine.Close()
+			}
+		})
+	} else if dave != nil {
 		_ = dave.Reset()
 	}
 }
