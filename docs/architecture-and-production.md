@@ -33,15 +33,14 @@ Core `go.mod` holds only `github.com/coder/websocket` and `github.com/klauspost/
 | `proxy` (centralized REST proxy) | `rest.WithDisableRateLimiter(true)`, `rest.WithBaseURL(...)`, `rest.WithHTTPClient(...)` |
 | `brokers` (NATS/Kafka fan-out) | `RawDispatchEvent`, `Client.HandleRawDispatch`, `WithReadOnlyCache(true)`, `WithApplicationID(...)` |
 | `oauth2` (user Bearer workflows) | `rest.WithAuthPrefix("Bearer")`, `rest.WithCustomAuth`, `rest.Request.FormURLEncoded`, per-auth `globalBuckets` in `rest.RateLimiter` |
-| `voice/dave` (MLS E2EE) | `voice.DAVEEngine` plugged into `JoinVoiceOptions.DAVEEngine` / `voice.Config.DAVEEngine` |
+| `voice/dave` (MLS E2EE) | `voice.DAVEEngine` (and optional `voice.DAVEBufferEngine`) plugged into `JoinVoiceOptions.DAVEEngine` / `voice.Config.DAVEEngine` |
 
 ### Remaining Pre-`v1.0.0` Interface Considerations
 
-While the options and storage hooks above are already non-breaking, three concrete fields/signatures would be breaking to generalize after locking `v1.0.0`:
+While the options and storage hooks above are already non-breaking, two concrete fields/signatures would be breaking to generalize after locking `v1.0.0`:
 
 1. `rest.Client.Limiter()` returns concrete `*rest.RateLimiter` rather than an interface (matters if an external distributed rate limiter wants to share `Client.REST` directly instead of disabling local limiting via proxy).
 2. `Client.Gateway` is concrete `*gateway.Manager` (matters if outbound `SendToGuild`/`UpdatePresence` should route transparently over an RPC interface).
-3. `voice.DAVEEngine` lacks lifecycle and SSRC methods (`Close`, `AddUser`, `RemoveUser`, `AssignSsrcToCodec`) and buffer-reusing `EncryptAudio` signatures needed for stateful C/WASM `libdave` bindings.
 
 ## Production Checklist and Known Limits
 
