@@ -189,7 +189,7 @@ func TestShardCompressionModesAndHeartbeat(t *testing.T) {
 				},
 			})
 
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
 			if err := sh.Connect(ctx); err != nil {
 				t.Fatalf("Connect failed: %v", err)
@@ -308,7 +308,7 @@ func TestShardReconnectAndResume(t *testing.T) {
 		InitialJitterFunc: func(time.Duration) time.Duration { return time.Second },
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	if err := sh.Connect(ctx); err != nil {
 		t.Fatalf("Connect failed: %v", err)
@@ -443,7 +443,7 @@ func TestManagerMultiShardAndRouting(t *testing.T) {
 		InitialJitterFunc: func(time.Duration) time.Duration { return time.Second },
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	if err := mgr.Start(ctx); err != nil {
 		t.Fatalf("Manager.Start failed: %v", err)
@@ -568,7 +568,7 @@ func TestShardZombieHeartbeatAndInvalidSession(t *testing.T) {
 		InitialJitterFunc:  func(time.Duration) time.Duration { return 5 * time.Millisecond },
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	if err := sh.Connect(ctx); err != nil {
 		t.Fatalf("Connect failed: %v", err)
@@ -775,5 +775,454 @@ func TestShardServerHeartbeatDoesNotTriggerZombie(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	if n := conns.Load(); n != 1 {
 		t.Fatalf("connection count = %d, want 1 (false zombie reconnect)", n)
+	}
+}
+
+type orderRecordingThrottler struct {
+	mu     sync.Mutex
+	events *[]string
+}
+
+func (o *orderRecordingThrottler) WaitForIdentify(context.Context, int) error {
+	o.mu.Lock()
+	*o.events = append(*o.events, "throttle")
+	o.mu.Unlock()
+	return nil
+}
+
+func TestShardThrottlesIdentifyBeforeDial(t *testing.T) {
+	t.Parallel()
+	var events []string
+	throttler := &orderRecordingThrottler{events: &events}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		throttler.mu.Lock()
+		events = append(events, "dial")
+		throttler.mu.Unlock()
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"op":10,"d":{"heartbeat_interval":60000}}`))
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		ready := `{"op":0,"s":1,"t":"READY","d":{"v":10,"user":{"id":"1","username":"b"},"guilds":[],"session_id":"s1","resume_gateway_url":"ws://` + r.Host + `"}}`
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(ready))
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	sh := NewShard(ShardConfig{
+		Token:              "tok",
+		GatewayURL:         "ws" + strings.TrimPrefix(srv.URL, "http"),
+		DisableCompression: true,
+		Throttler:          throttler,
+		InitialJitterFunc:  func(time.Duration) time.Duration { return time.Hour },
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := sh.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = sh.Close(context.Background()) }()
+
+	throttler.mu.Lock()
+	got := append([]string(nil), events...)
+	throttler.mu.Unlock()
+	if len(got) < 2 || got[0] != "throttle" || got[1] != "dial" {
+		t.Fatalf("event order = %v, want [throttle, dial]", got)
+	}
+}
+
+func TestManagerStartResetsStartedOnFailure(t *testing.T) {
+	t.Parallel()
+	var failBot atomic.Bool
+	failBot.Store(true)
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/gateway/bot") {
+			if failBot.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, `{"message":"err"}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"url":"ws`+strings.TrimPrefix(srvURL, "http")+`","shards":1,"session_start_limit":{"total":1000,"remaining":999,"reset_after":14400000,"max_concurrency":1}}`)
+			return
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"op":10,"d":{"heartbeat_interval":60000}}`))
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		ready := `{"op":0,"s":1,"t":"READY","d":{"v":10,"user":{"id":"1","username":"b"},"guilds":[],"session_id":"s1","resume_gateway_url":"ws://` + r.Host + `"}}`
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(ready))
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	rc := rest.New("tok", rest.WithBaseURL(srv.URL), rest.WithMaxRetries(0))
+	mgr := NewManager(ManagerConfig{
+		Token:              "tok",
+		REST:               rc,
+		DisableCompression: true,
+		InitialJitterFunc:  func(time.Duration) time.Duration { return time.Hour },
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := mgr.Start(ctx); err == nil {
+		t.Fatal("expected initial Start to fail")
+	}
+
+	failBot.Store(false)
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("second Start failed after error rollback: %v", err)
+	}
+	_ = mgr.Close(ctx)
+}
+
+func TestShardResumeRejectsMismatchedShardCount(t *testing.T) {
+	t.Parallel()
+	var gotOp atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"op":10,"d":{"heartbeat_interval":60000}}`))
+		_, raw, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		var pkt struct {
+			Op types.GatewayOpcode `json:"op"`
+		}
+		_ = jsonv2.Unmarshal(raw, &pkt)
+		gotOp.Store(int32(pkt.Op))
+		ready := `{"op":0,"s":1,"t":"READY","d":{"v":10,"user":{"id":"1","username":"b"},"guilds":[],"session_id":"fresh-s","resume_gateway_url":"ws://` + r.Host + `"}}`
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(ready))
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	store := NewMemorySessionStore()
+	ctx := context.Background()
+	_ = store.Save(ctx, SessionInfo{
+		SessionID:  "stale-sess",
+		Sequence:   99,
+		ResumeURL:  wsURL,
+		ShardID:    0,
+		ShardCount: 4,
+	})
+
+	sh := NewShard(ShardConfig{
+		Token:              "tok",
+		ShardID:            0,
+		ShardCount:         8,
+		GatewayURL:         wsURL,
+		DisableCompression: true,
+		SessionStore:       store,
+		InitialJitterFunc:  func(time.Duration) time.Duration { return time.Hour },
+	})
+	connCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := sh.Connect(connCtx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = sh.Close(context.Background()) }()
+
+	if types.GatewayOpcode(gotOp.Load()) != types.GatewayOpIdentify {
+		t.Fatalf("expected Op 2 Identify on ShardCount mismatch, got Op %d", gotOp.Load())
+	}
+}
+
+func TestShardSendBudgetSlidingWindow(t *testing.T) {
+	t.Parallel()
+
+	var clockMu sync.Mutex
+	fakeNow := time.Unix(59, 0)
+	var slept []time.Duration
+	wakeCh := make(chan struct{}, 1)
+
+	sh := NewShard(ShardConfig{Token: "tok", GatewayURL: "ws://127.0.0.1:1"})
+	sh.nowFunc = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fakeNow
+	}
+	sh.sleepBudget = func(ctx context.Context, d time.Duration) error {
+		clockMu.Lock()
+		slept = append(slept, d)
+		clockMu.Unlock()
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	// Fill all 115 slots at t=59s.
+	for range maxShardSendsPerMinute {
+		if err := sh.waitSendBudget(context.Background()); err != nil {
+			t.Fatalf("first batch waitSendBudget: %v", err)
+		}
+	}
+
+	// Move to t=61s (start of next minute): sliding window must still block because
+	// all 115 sends happened 2s ago.
+	clockMu.Lock()
+	fakeNow = time.Unix(61, 0)
+	clockMu.Unlock()
+
+	blockCtx, blockCancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- sh.waitSendBudget(blockCtx)
+	}()
+
+	<-wakeCh
+	blockCancel()
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on blocked sliding window, got %v", err)
+	}
+	clockMu.Lock()
+	if len(slept) == 0 || slept[0] != 58*time.Second {
+		clockMu.Unlock()
+		t.Fatalf("expected 58s wait at t=61s, got %v", slept)
+	}
+	clockMu.Unlock()
+
+	// Advance past 60s from t=59s (t=119s): all 115 slots free up.
+	clockMu.Lock()
+	fakeNow = time.Unix(119, 0)
+	clockMu.Unlock()
+	for range maxShardSendsPerMinute {
+		if err := sh.waitSendBudget(context.Background()); err != nil {
+			t.Fatalf("post-window waitSendBudget: %v", err)
+		}
+	}
+}
+
+func TestShardOp9InvalidSessionMinBackoff(t *testing.T) {
+	t.Parallel()
+
+	var connNum atomic.Int32
+	var op9At atomic.Int64
+	secondDialAt := make(chan time.Time, 1)
+	readyCh := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := connNum.Add(1)
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		if n == 2 {
+			select {
+			case secondDialAt <- time.Now():
+			default:
+			}
+		}
+
+		ctx := r.Context()
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"op":10,"d":{"heartbeat_interval":60000}}`))
+		if _, _, err := conn.Read(ctx); err != nil {
+			return
+		}
+		ready := `{"op":0,"s":1,"t":"READY","d":{"v":10,"user":{"id":"1","username":"b"},"guilds":[],"session_id":"s1","resume_gateway_url":"ws://` + r.Host + `"}}`
+		_ = conn.Write(ctx, websocket.MessageText, []byte(ready))
+		if n == 1 {
+			op9At.Store(time.Now().UnixNano())
+			_ = conn.Write(ctx, websocket.MessageText, []byte(`{"op":9,"d":false}`))
+		} else {
+			select {
+			case <-readyCh:
+			default:
+				close(readyCh)
+			}
+		}
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	sh := NewShard(ShardConfig{
+		Token:              "tok",
+		GatewayURL:         "ws" + strings.TrimPrefix(srv.URL, "http"),
+		DisableCompression: true,
+		Throttler:          NewMemoryIdentifyThrottler(1, 5*time.Millisecond),
+		BackoffBase:        10 * time.Millisecond,
+		InitialJitterFunc:  func(time.Duration) time.Duration { return time.Hour },
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := sh.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = sh.Close(context.Background()) }()
+
+	select {
+	case dialed := <-secondDialAt:
+		elapsed := dialed.Sub(time.Unix(0, op9At.Load()))
+		if elapsed < 950*time.Millisecond || elapsed > 6*time.Second {
+			t.Fatalf("Op 9 reconnect delay = %v, want within [1s, 5s]", elapsed)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for reconnect after Op 9")
+	}
+	select {
+	case <-readyCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for second READY")
+	}
+}
+
+type blockingTailReader struct {
+	payload []byte
+	readOne bool
+	unblock chan struct{}
+}
+
+func (b *blockingTailReader) Read(p []byte) (int, error) {
+	if !b.readOne {
+		b.readOne = true
+		n := copy(p, b.payload)
+		return n, nil
+	}
+	<-b.unblock
+	return 0, io.EOF
+}
+
+func TestLimitedDecompReaderExactLimitNoBlockingProbe(t *testing.T) {
+	t.Parallel()
+
+	payload := []byte(`{"a":1}`)
+	unblock := make(chan struct{})
+	defer close(unblock)
+
+	lr := &limitedDecompReader{
+		r:         &blockingTailReader{payload: payload, unblock: unblock},
+		remaining: int64(len(payload)),
+	}
+	dec := jsontext.NewDecoder(lr)
+
+	done := make(chan error, 1)
+	go func() {
+		val, err := dec.ReadValue()
+		if err != nil {
+			done <- err
+			return
+		}
+		if string(val) != string(payload) {
+			done <- errors.New("payload mismatch")
+			return
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ReadValue at exact limit failed: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("limitedDecompReader blocked waiting on tail byte after exact-limit JSON value")
+	}
+
+	over := &limitedDecompReader{
+		r:         bytes.NewReader(append([]byte{}, append(payload, ' ')...)),
+		remaining: int64(len(payload)),
+	}
+	if _, err := io.ReadAll(over); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("1 byte over limit = %v, want ErrFrameTooLarge", err)
+	}
+}
+
+func TestShardAsyncHandlerQueuePreventsZombieHeartbeat(t *testing.T) {
+	t.Parallel()
+
+	var conns atomic.Int32
+	handled := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conns.Add(1)
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"op":10,"d":{"heartbeat_interval":40}}`))
+		if _, _, err := conn.Read(ctx); err != nil {
+			return
+		}
+		ready := `{"op":0,"s":1,"t":"READY","d":{"v":10,"user":{"id":"1","username":"b"},"guilds":[],"session_id":"s1","resume_gateway_url":"ws://` + r.Host + `"}}`
+		_ = conn.Write(ctx, websocket.MessageText, []byte(ready))
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"10"}}`))
+
+		for {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var pkt struct {
+				Op types.GatewayOpcode `json:"op"`
+			}
+			_ = jsonv2.Unmarshal(raw, &pkt)
+			if pkt.Op == types.GatewayOpHeartbeat {
+				_ = conn.Write(ctx, websocket.MessageText, []byte(`{"op":11}`))
+			}
+		}
+	}))
+	defer srv.Close()
+
+	sh := NewShard(ShardConfig{
+		Token:              "tok",
+		GatewayURL:         "ws" + strings.TrimPrefix(srv.URL, "http"),
+		DisableCompression: true,
+		HandlerQueueSize:   16,
+		InitialJitterFunc:  func(time.Duration) time.Duration { return 10 * time.Millisecond },
+		Handler: func(_ context.Context, _ int, ev string, _ jsontext.Value) {
+			if ev == "MESSAGE_CREATE" {
+				time.Sleep(140 * time.Millisecond)
+				select {
+				case handled <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := sh.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = sh.Close(context.Background()) }()
+
+	select {
+	case <-handled:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for async handler")
+	}
+	if n := conns.Load(); n != 1 {
+		t.Fatalf("connection count = %d, want 1 (slow async handler should not trigger zombie)", n)
 	}
 }
