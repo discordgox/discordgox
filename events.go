@@ -6,6 +6,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"reflect"
 	"slices"
+	"sync/atomic"
 
 	"github.com/discordgox/discordgox/cache"
 	"github.com/discordgox/discordgox/option"
@@ -14,9 +15,10 @@ import (
 )
 
 type handlerEntry struct {
-	id   uint64
-	once bool
-	fn   func(any)
+	id    uint64
+	once  bool
+	fired atomic.Bool
+	fn    func(any)
 }
 
 // On registers a typed event listener on c and returns an unsubscribe function.
@@ -30,13 +32,33 @@ func Once[E any](c *Client, fn func(E)) func() {
 	return registerHandler(c, true, fn)
 }
 
+func (c *Client) publishHandlersLocked() {
+	snap := make(map[reflect.Type][]*handlerEntry, len(c.handlers))
+	for k, list := range c.handlers {
+		kept := make([]*handlerEntry, 0, len(list))
+		for _, h := range list {
+			if h.once && h.fired.Load() {
+				continue
+			}
+			kept = append(kept, h)
+		}
+		if len(kept) == 0 {
+			delete(c.handlers, k)
+			continue
+		}
+		c.handlers[k] = kept
+		snap[k] = slices.Clone(kept)
+	}
+	c.handlerSnapshot.Store(&snap)
+}
+
 func registerHandler[E any](c *Client, once bool, fn func(E)) func() {
 	if c == nil || fn == nil {
 		return func() {}
 	}
 	typ := reflect.TypeFor[E]()
 	id := c.nextHandlerID.Add(1)
-	entry := handlerEntry{
+	entry := &handlerEntry{
 		id:   id,
 		once: once,
 		fn: func(ev any) {
@@ -46,12 +68,13 @@ func registerHandler[E any](c *Client, once bool, fn func(E)) func() {
 		},
 	}
 
-	c.mu.Lock()
+	c.handlerMu.Lock()
 	if c.handlers == nil {
-		c.handlers = make(map[reflect.Type][]handlerEntry)
+		c.handlers = make(map[reflect.Type][]*handlerEntry)
 	}
 	c.handlers[typ] = append(c.handlers[typ], entry)
-	c.mu.Unlock()
+	c.publishHandlersLocked()
+	c.handlerMu.Unlock()
 
 	return func() {
 		c.removeHandler(typ, id)
@@ -59,50 +82,83 @@ func registerHandler[E any](c *Client, once bool, fn func(E)) func() {
 }
 
 func (c *Client) removeHandler(typ reflect.Type, id uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.handlerMu.Lock()
+	defer c.handlerMu.Unlock()
 	list := c.handlers[typ]
 	for i := range list {
 		if list[i].id == id {
 			c.handlers[typ] = slices.Delete(list, i, i+1)
+			c.publishHandlersLocked()
 			return
 		}
 	}
+}
+
+func hasListeners[E any](c *Client) bool {
+	if c == nil {
+		return false
+	}
+	m := c.handlerSnapshot.Load()
+	if m == nil {
+		return false
+	}
+	list := (*m)[reflect.TypeFor[E]()]
+	for _, h := range list {
+		if !h.once || !h.fired.Load() {
+			return true
+		}
+	}
+	return false
 }
 
 func emit[E any](c *Client, ev E) {
 	if c == nil {
 		return
 	}
-	typ := reflect.TypeFor[E]()
-
-	c.mu.Lock()
-	list := c.handlers[typ]
-	if len(list) == 0 {
-		c.mu.Unlock()
+	m := c.handlerSnapshot.Load()
+	if m == nil {
 		return
 	}
-	snapshot := slices.Clone(list)
-	// Remove one-shot entries atomically before releasing the lock.
-	kept := list[:0]
-	for _, h := range list {
-		if !h.once {
-			kept = append(kept, h)
-		}
-	}
-	if len(kept) == 0 {
-		delete(c.handlers, typ)
-	} else {
-		c.handlers[typ] = kept
+	typ := reflect.TypeFor[E]()
+	list := (*m)[typ]
+	if len(list) == 0 {
+		return
 	}
 	syncRun := c.syncEvents
-	c.mu.Unlock()
 
 	if !syncRun && c.eventPool != nil {
 		if chID, ok := orderedChannelKey(ev); ok {
+			hasOnce := false
+			for _, h := range list {
+				if h.once {
+					hasOnce = true
+					break
+				}
+			}
+			if !hasOnce {
+				c.eventPool.Submit(chID, func() {
+					for _, h := range list {
+						func(entry *handlerEntry) {
+							defer c.recoverHandler(ev)
+							entry.fn(ev)
+						}(h)
+					}
+				})
+				return
+			}
+			toRun := make([]*handlerEntry, 0, len(list))
+			for _, h := range list {
+				if h.once && !h.fired.CompareAndSwap(false, true) {
+					continue
+				}
+				toRun = append(toRun, h)
+			}
+			if len(toRun) == 0 {
+				return
+			}
 			c.eventPool.Submit(chID, func() {
-				for _, h := range snapshot {
-					func(entry handlerEntry) {
+				for _, h := range toRun {
+					func(entry *handlerEntry) {
 						defer c.recoverHandler(ev)
 						entry.fn(ev)
 					}(h)
@@ -112,14 +168,39 @@ func emit[E any](c *Client, ev E) {
 		}
 	}
 
-	for _, h := range snapshot {
+	for _, h := range list {
+		if h.once && !h.fired.CompareAndSwap(false, true) {
+			continue
+		}
 		if syncRun {
-			func(entry handlerEntry) {
+			func(entry *handlerEntry) {
 				defer c.recoverHandler(ev)
 				entry.fn(ev)
 			}(h)
+		} else if c.eventSem != nil {
+			if c.eventOverflow == OrderedOverflowDrop {
+				select {
+				case c.eventSem <- struct{}{}:
+					go func(entry *handlerEntry) {
+						defer func() { <-c.eventSem }()
+						defer c.recoverHandler(ev)
+						entry.fn(ev)
+					}(h)
+				default:
+					if c.Logger != nil {
+						c.Logger.Warn("event concurrency limit reached, dropping event", "event", typ.String())
+					}
+				}
+			} else {
+				c.eventSem <- struct{}{}
+				go func(entry *handlerEntry) {
+					defer func() { <-c.eventSem }()
+					defer c.recoverHandler(ev)
+					entry.fn(ev)
+				}(h)
+			}
 		} else {
-			go func(entry handlerEntry) {
+			go func(entry *handlerEntry) {
 				defer c.recoverHandler(ev)
 				entry.fn(ev)
 			}(h)
@@ -388,15 +469,209 @@ func (c *Client) handleGatewayDispatch(ctx context.Context, shardID int, eventTy
 		ctx = context.Background()
 	}
 
+	emitRaw := func() {
+		if hasListeners[*RawDispatchEvent](c) {
+			emit(c, &RawDispatchEvent{
+				Client:  c,
+				ShardID: shardID,
+				Type:    eventType,
+				Data:    jsontext.Value(slices.Clone(data)),
+			})
+		}
+	}
+
+	// Fast single-decode path for the highest-frequency Gateway events.
+	switch eventType {
+	case "MESSAGE_CREATE":
+		var msg types.MessageData
+		if err := jsonv2.Unmarshal(data, &msg); err != nil {
+			c.Logger.Warn("failed decoding MESSAGE_CREATE", "shard", shardID, "err", err)
+			return
+		}
+		if !c.readOnlyCache && c.State != nil {
+			if preErr := c.State.ApplyMessageCreate(ctx, msg); preErr != nil {
+				c.Logger.Warn("failed applying gateway event to state cache", "event", eventType, "shard", shardID, "err", preErr)
+			}
+		}
+		emitRaw()
+		emit(c, &MessageCreateEvent{
+			ShardID: shardID,
+			Message: c.wrapMessage(msg, false),
+		})
+		return
+
+	case "MESSAGE_DELETE":
+		var payload struct {
+			ID        snowflake.ID                  `json:"id"`
+			ChannelID snowflake.ID                  `json:"channel_id"`
+			GuildID   option.Optional[snowflake.ID] `json:"guild_id"`
+		}
+		if err := jsonv2.Unmarshal(data, &payload); err != nil {
+			c.Logger.Warn("failed decoding MESSAGE_DELETE", "shard", shardID, "err", err)
+			return
+		}
+		var beforeMessage *Message
+		if c.State != nil {
+			if m, ok, _ := c.State.Messages.Get(ctx, cache.CompositeKey{ScopeID: payload.ChannelID, EntityID: payload.ID}); ok {
+				beforeMessage = c.wrapMessage(m, false)
+			}
+			if !c.readOnlyCache {
+				if preErr := c.State.ApplyMessageDelete(ctx, payload.ChannelID, payload.ID); preErr != nil {
+					c.Logger.Warn("failed applying gateway event to state cache", "event", eventType, "shard", shardID, "err", preErr)
+				}
+			}
+		}
+		emitRaw()
+		msg := beforeMessage
+		if msg == nil {
+			if !c.Partials.Has(PartialMessage) {
+				return
+			}
+			msg = c.wrapMessage(types.MessageData{
+				ID:        payload.ID,
+				ChannelID: payload.ChannelID,
+				GuildID:   payload.GuildID,
+			}, true)
+		}
+		emit(c, &MessageDeleteEvent{
+			Client:    c,
+			ShardID:   shardID,
+			ID:        payload.ID,
+			ChannelID: payload.ChannelID,
+			GuildID:   payload.GuildID.ValueOr(0),
+			Message:   msg,
+		})
+		return
+
+	case "GUILD_MEMBER_ADD":
+		var m types.MemberData
+		if err := jsonv2.Unmarshal(data, &m); err != nil {
+			c.Logger.Warn("failed decoding GUILD_MEMBER_ADD", "shard", shardID, "err", err)
+			return
+		}
+		if !c.readOnlyCache && c.State != nil {
+			if preErr := c.State.ApplyGuildMemberAdd(ctx, m); preErr != nil {
+				c.Logger.Warn("failed applying gateway event to state cache", "event", eventType, "shard", shardID, "err", preErr)
+			}
+		}
+		emitRaw()
+		emit(c, &MemberAddEvent{
+			ShardID: shardID,
+			Member:  c.wrapMember(m, false),
+		})
+		return
+
+	case "GUILD_MEMBER_UPDATE":
+		var m types.MemberData
+		if err := jsonv2.Unmarshal(data, &m); err != nil {
+			c.Logger.Warn("failed decoding GUILD_MEMBER_UPDATE", "shard", shardID, "err", err)
+			return
+		}
+		var (
+			beforeMember    *Member
+			hasCachedMember bool
+		)
+		if c.State != nil {
+			if m.User != nil {
+				if prev, ok, _ := c.State.Members.Get(ctx, cache.CompositeKey{ScopeID: m.GuildID, EntityID: m.User.ID}); ok {
+					hasCachedMember = true
+					beforeMember = c.wrapMember(prev, false)
+				}
+			}
+			if !c.readOnlyCache {
+				if preErr := c.State.ApplyGuildMemberUpdate(ctx, m); preErr != nil {
+					c.Logger.Warn("failed applying gateway event to state cache", "event", eventType, "shard", shardID, "err", preErr)
+				}
+			}
+		}
+		emitRaw()
+		if !hasCachedMember && m.JoinedAt.IsZero() && !c.Partials.Has(PartialGuildMember) {
+			return
+		}
+		if m.User != nil && c.State != nil {
+			if stored, ok, _ := c.State.Members.Get(ctx, cache.CompositeKey{ScopeID: m.GuildID, EntityID: m.User.ID}); ok {
+				m = stored
+			}
+		}
+		emit(c, &MemberUpdateEvent{
+			Client:  c,
+			ShardID: shardID,
+			Before:  beforeMember,
+			After:   c.wrapMember(m, !hasCachedMember && m.JoinedAt.IsZero()),
+		})
+		return
+
+	case "GUILD_MEMBER_REMOVE":
+		var payload struct {
+			GuildID snowflake.ID   `json:"guild_id"`
+			User    types.UserData `json:"user"`
+		}
+		if err := jsonv2.Unmarshal(data, &payload); err != nil {
+			c.Logger.Warn("failed decoding GUILD_MEMBER_REMOVE", "shard", shardID, "err", err)
+			return
+		}
+		var (
+			beforeMember    *Member
+			hasCachedMember bool
+		)
+		if c.State != nil {
+			if prev, ok, _ := c.State.Members.Get(ctx, cache.CompositeKey{ScopeID: payload.GuildID, EntityID: payload.User.ID}); ok {
+				hasCachedMember = true
+				beforeMember = c.wrapMember(prev, false)
+			}
+			if !c.readOnlyCache {
+				if preErr := c.State.ApplyGuildMemberRemove(ctx, payload.GuildID, payload.User.ID); preErr != nil {
+					c.Logger.Warn("failed applying gateway event to state cache", "event", eventType, "shard", shardID, "err", preErr)
+				}
+			}
+		}
+		emitRaw()
+		if !hasCachedMember && !c.Partials.Has(PartialGuildMember) {
+			return
+		}
+		emit(c, &MemberRemoveEvent{
+			Client:  c,
+			ShardID: shardID,
+			GuildID: payload.GuildID,
+			User:    c.wrapUser(payload.User, false),
+			Before:  beforeMember,
+		})
+		return
+
+	case "VOICE_STATE_UPDATE":
+		var vs types.VoiceStateData
+		if err := jsonv2.Unmarshal(data, &vs); err != nil {
+			c.Logger.Warn("failed decoding VOICE_STATE_UPDATE", "shard", shardID, "err", err)
+			return
+		}
+		var beforeVoice *types.VoiceStateData
+		if c.State != nil {
+			if prev, ok, _ := c.State.VoiceStates.Get(ctx, cache.CompositeKey{ScopeID: vs.GuildID.ValueOr(0), EntityID: vs.UserID}); ok {
+				cp := prev
+				beforeVoice = &cp
+			}
+			if !c.readOnlyCache {
+				if preErr := c.State.ApplyVoiceStateUpdate(ctx, vs); preErr != nil {
+					c.Logger.Warn("failed applying gateway event to state cache", "event", eventType, "shard", shardID, "err", preErr)
+				}
+			}
+		}
+		emitRaw()
+		emit(c, &VoiceStateUpdateEvent{
+			Client:  c,
+			ShardID: shardID,
+			Before:  beforeVoice,
+			After:   vs,
+		})
+		return
+	}
+
 	// Capture Before state synchronously before ApplyGatewayEvent mutates stores.
 	var (
 		beforeGuild      *Guild
 		beforeChannel    *Channel
-		beforeMember     *Member
-		hasCachedMember  bool
 		beforeMessage    *Message
 		hasCachedMessage bool
-		beforeVoice      *types.VoiceStateData
 		preErr           error
 	)
 
@@ -426,29 +701,7 @@ func (c *Client) handleGatewayDispatch(ctx context.Context, shardID int, eventTy
 				beforeChannel = c.wrapChannel(ch, false)
 			}
 		}
-	case "GUILD_MEMBER_UPDATE":
-		var idOnly struct {
-			GuildID snowflake.ID    `json:"guild_id"`
-			User    *types.UserData `json:"user"`
-		}
-		if err := jsonv2.Unmarshal(data, &idOnly); err == nil && idOnly.User != nil {
-			if m, ok, _ := c.State.Members.Get(ctx, cache.CompositeKey{ScopeID: idOnly.GuildID, EntityID: idOnly.User.ID}); ok {
-				hasCachedMember = true
-				beforeMember = c.wrapMember(m, false)
-			}
-		}
-	case "GUILD_MEMBER_REMOVE":
-		var payload struct {
-			GuildID snowflake.ID   `json:"guild_id"`
-			User    types.UserData `json:"user"`
-		}
-		if err := jsonv2.Unmarshal(data, &payload); err == nil {
-			if m, ok, _ := c.State.Members.Get(ctx, cache.CompositeKey{ScopeID: payload.GuildID, EntityID: payload.User.ID}); ok {
-				hasCachedMember = true
-				beforeMember = c.wrapMember(m, false)
-			}
-		}
-	case "MESSAGE_UPDATE", "MESSAGE_DELETE":
+	case "MESSAGE_UPDATE":
 		var idOnly struct {
 			ID        snowflake.ID `json:"id"`
 			ChannelID snowflake.ID `json:"channel_id"`
@@ -457,17 +710,6 @@ func (c *Client) handleGatewayDispatch(ctx context.Context, shardID int, eventTy
 			if m, ok, _ := c.State.Messages.Get(ctx, cache.CompositeKey{ScopeID: idOnly.ChannelID, EntityID: idOnly.ID}); ok {
 				hasCachedMessage = true
 				beforeMessage = c.wrapMessage(m, false)
-			}
-		}
-	case "VOICE_STATE_UPDATE":
-		var idOnly struct {
-			GuildID option.Optional[snowflake.ID] `json:"guild_id"`
-			UserID  snowflake.ID                  `json:"user_id"`
-		}
-		if err := jsonv2.Unmarshal(data, &idOnly); err == nil {
-			if vs, ok, _ := c.State.VoiceStates.Get(ctx, cache.CompositeKey{ScopeID: idOnly.GuildID.ValueOr(0), EntityID: idOnly.UserID}); ok {
-				cp := vs
-				beforeVoice = &cp
 			}
 		}
 	}
@@ -481,13 +723,7 @@ func (c *Client) handleGatewayDispatch(ctx context.Context, shardID int, eventTy
 		}
 	}
 
-	// Emit raw frame to any raw listeners.
-	emit(c, &RawDispatchEvent{
-		Client:  c,
-		ShardID: shardID,
-		Type:    eventType,
-		Data:    jsontext.Value(slices.Clone(data)),
-	})
+	emitRaw()
 
 	switch eventType {
 	case "READY":
@@ -597,69 +833,6 @@ func (c *Client) handleGatewayDispatch(ctx context.Context, shardID int, eventTy
 			Channel: c.wrapChannel(ch, false),
 		})
 
-	case "GUILD_MEMBER_ADD":
-		var m types.MemberData
-		if err := jsonv2.Unmarshal(data, &m); err != nil {
-			c.Logger.Warn("failed decoding GUILD_MEMBER_ADD", "shard", shardID, "err", err)
-			return
-		}
-		emit(c, &MemberAddEvent{
-			ShardID: shardID,
-			Member:  c.wrapMember(m, false),
-		})
-
-	case "GUILD_MEMBER_UPDATE":
-		var m types.MemberData
-		if err := jsonv2.Unmarshal(data, &m); err != nil {
-			c.Logger.Warn("failed decoding GUILD_MEMBER_UPDATE", "shard", shardID, "err", err)
-			return
-		}
-		if !hasCachedMember && m.JoinedAt.IsZero() && !c.Partials.Has(PartialGuildMember) {
-			return
-		}
-		if m.User != nil {
-			if stored, ok, _ := c.State.Members.Get(ctx, cache.CompositeKey{ScopeID: m.GuildID, EntityID: m.User.ID}); ok {
-				m = stored
-			}
-		}
-		emit(c, &MemberUpdateEvent{
-			Client:  c,
-			ShardID: shardID,
-			Before:  beforeMember,
-			After:   c.wrapMember(m, !hasCachedMember && m.JoinedAt.IsZero()),
-		})
-
-	case "GUILD_MEMBER_REMOVE":
-		var payload struct {
-			GuildID snowflake.ID   `json:"guild_id"`
-			User    types.UserData `json:"user"`
-		}
-		if err := jsonv2.Unmarshal(data, &payload); err != nil {
-			c.Logger.Warn("failed decoding GUILD_MEMBER_REMOVE", "shard", shardID, "err", err)
-			return
-		}
-		if !hasCachedMember && !c.Partials.Has(PartialGuildMember) {
-			return
-		}
-		emit(c, &MemberRemoveEvent{
-			Client:  c,
-			ShardID: shardID,
-			GuildID: payload.GuildID,
-			User:    c.wrapUser(payload.User, false),
-			Before:  beforeMember,
-		})
-
-	case "MESSAGE_CREATE":
-		var msg types.MessageData
-		if err := jsonv2.Unmarshal(data, &msg); err != nil {
-			c.Logger.Warn("failed decoding MESSAGE_CREATE", "shard", shardID, "err", err)
-			return
-		}
-		emit(c, &MessageCreateEvent{
-			ShardID: shardID,
-			Message: c.wrapMessage(msg, false),
-		})
-
 	case "MESSAGE_UPDATE":
 		var incoming types.MessageData
 		if err := jsonv2.Unmarshal(data, &incoming); err != nil {
@@ -680,36 +853,6 @@ func (c *Client) handleGatewayDispatch(ctx context.Context, shardID int, eventTy
 			ShardID: shardID,
 			Before:  beforeMessage,
 			After:   c.wrapMessage(afterData, isPartial),
-		})
-
-	case "MESSAGE_DELETE":
-		var payload struct {
-			ID        snowflake.ID                  `json:"id"`
-			ChannelID snowflake.ID                  `json:"channel_id"`
-			GuildID   option.Optional[snowflake.ID] `json:"guild_id"`
-		}
-		if err := jsonv2.Unmarshal(data, &payload); err != nil {
-			c.Logger.Warn("failed decoding MESSAGE_DELETE", "shard", shardID, "err", err)
-			return
-		}
-		msg := beforeMessage
-		if msg == nil {
-			if !c.Partials.Has(PartialMessage) {
-				return
-			}
-			msg = c.wrapMessage(types.MessageData{
-				ID:        payload.ID,
-				ChannelID: payload.ChannelID,
-				GuildID:   payload.GuildID,
-			}, true)
-		}
-		emit(c, &MessageDeleteEvent{
-			Client:    c,
-			ShardID:   shardID,
-			ID:        payload.ID,
-			ChannelID: payload.ChannelID,
-			GuildID:   payload.GuildID.ValueOr(0),
-			Message:   msg,
 		})
 
 	case "MESSAGE_DELETE_BULK":
@@ -791,19 +934,6 @@ func (c *Client) handleGatewayDispatch(ctx context.Context, shardID int, eventTy
 		}
 		c.cacheInteractionEntities(ctx, inter)
 		emit(c, c.wrapInteraction(inter, shardID))
-
-	case "VOICE_STATE_UPDATE":
-		var vs types.VoiceStateData
-		if err := jsonv2.Unmarshal(data, &vs); err != nil {
-			c.Logger.Warn("failed decoding VOICE_STATE_UPDATE", "shard", shardID, "err", err)
-			return
-		}
-		emit(c, &VoiceStateUpdateEvent{
-			Client:  c,
-			ShardID: shardID,
-			Before:  beforeVoice,
-			After:   vs,
-		})
 
 	case "VOICE_SERVER_UPDATE":
 		var vs struct {

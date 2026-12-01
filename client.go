@@ -52,6 +52,7 @@ type clientOptions struct {
 	orderedChannelWorkers   int
 	orderedChannelQueueSize int
 	orderedChannelOverflow  OrderedChannelOverflow
+	maxEventConcurrency     int
 	onPanic                 func(event any, recovered any, stack []byte)
 	identifyThrottler       gateway.IdentifyThrottler
 	maxConcurrency          int
@@ -281,6 +282,20 @@ func WithOrderedChannelOverflow(policy OrderedChannelOverflow) ClientOption {
 	}
 }
 
+// WithMaxEventConcurrency limits concurrent asynchronous non-ordered event handler
+// goroutines to n (0 means unbounded). When combined with
+// WithOrderedChannelOverflow(OrderedOverflowDrop), excess dispatches are dropped
+// with a warning instead of applying backpressure.
+func WithMaxEventConcurrency(n int) ClientOption {
+	return func(o *clientOptions) error {
+		if n < 0 {
+			return errors.New("discord: max event concurrency cannot be negative")
+		}
+		o.maxEventConcurrency = n
+		return nil
+	}
+}
+
 // Client is the top-level Discord orchestrator combining REST, multi-shard Gateway,
 // StateCache, Sweeper, Partials, Managers, and typed Event/Collector subscriptions.
 type Client struct {
@@ -302,9 +317,12 @@ type Client struct {
 	readOnlyCache bool
 	onPanic       func(event any, recovered any, stack []byte)
 
-	mu            sync.RWMutex
-	handlers      map[reflect.Type][]handlerEntry
-	nextHandlerID atomic.Uint64
+	handlerMu       sync.Mutex
+	handlers        map[reflect.Type][]*handlerEntry
+	handlerSnapshot atomic.Pointer[map[reflect.Type][]*handlerEntry]
+	nextHandlerID   atomic.Uint64
+	eventSem        chan struct{}
+	eventOverflow   OrderedChannelOverflow
 
 	sweepMu     sync.Mutex
 	sweepCancel context.CancelFunc
@@ -367,11 +385,17 @@ func New(token string, opts ...ClientOption) (*Client, error) {
 		syncEvents:    cfg.syncEvents,
 		readOnlyCache: cfg.readOnlyCache,
 		onPanic:       cfg.onPanic,
-		handlers:      make(map[reflect.Type][]handlerEntry),
+		handlers:      make(map[reflect.Type][]*handlerEntry),
+		eventOverflow: cfg.orderedChannelOverflow,
 		voiceConns:    make(map[Snowflake]*voice.Connection),
 		voiceJoining:  make(map[Snowflake]int),
 		chunkWaiters:  make(map[string]*memberChunkWaiter),
 		eventPool:     newChannelEventPool(cfg.orderedChannelWorkers, cfg.orderedChannelQueueSize, cfg.orderedChannelOverflow, cfg.logger),
+	}
+	emptyHandlers := make(map[reflect.Type][]*handlerEntry)
+	c.handlerSnapshot.Store(&emptyHandlers)
+	if cfg.maxEventConcurrency > 0 {
+		c.eventSem = make(chan struct{}, cfg.maxEventConcurrency)
 	}
 
 	if cfg.sweeperConfig != nil {
