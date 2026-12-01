@@ -633,3 +633,162 @@ func BenchmarkStateCacheGuildDelete(b *testing.B) {
 		})
 	}
 }
+
+func TestMessageUpdateUncachedPartialDoesNotPolluteCache(t *testing.T) {
+	ctx := context.Background()
+	sc := NewStateCache(DefaultConfig())
+
+	// Partial embed-unfurl update for an uncached message (no author/timestamp).
+	if err := sc.ApplyGatewayEvent(ctx, "MESSAGE_UPDATE", jsontext.Value(`{
+		"id": "900",
+		"channel_id": "20",
+		"embeds": [{"title": "unfurl"}]
+	}`)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := sc.Messages.Len(ctx); err != nil || n != 0 {
+		t.Fatalf("Messages.Len after partial miss = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// Partial update with author but missing timestamp still does not create a hollow entry.
+	if err := sc.ApplyGatewayEvent(ctx, "MESSAGE_UPDATE", jsontext.Value(`{
+		"id": "901",
+		"channel_id": "20",
+		"author": {"id": "50", "username": "alice", "discriminator": "0"},
+		"content": "partial"
+	}`)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := sc.Messages.Len(ctx); err != nil || n != 0 {
+		t.Fatalf("Messages.Len after missing-timestamp miss = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// Complete update with both author and timestamp is stored cleanly.
+	if err := sc.ApplyGatewayEvent(ctx, "MESSAGE_UPDATE", jsontext.Value(`{
+		"id": "902",
+		"channel_id": "20",
+		"guild_id": "10",
+		"author": {"id": "50", "username": "alice", "discriminator": "0"},
+		"content": "complete",
+		"timestamp": "2026-01-01T12:00:00Z",
+		"type": 19
+	}`)); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok, err := sc.Messages.Get(ctx, CompositeKey{ScopeID: 20, EntityID: 902})
+	if err != nil || !ok {
+		t.Fatalf("Messages.Get(902) = (%+v, %v, %v), want cached", msg, ok, err)
+	}
+	wantTS := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	if !msg.Timestamp.Equal(wantTS) || msg.Type != types.MessageType(19) || msg.Content != "complete" {
+		t.Fatalf("stored complete update = %+v, want ts=%v type=19", msg, wantTS)
+	}
+}
+
+func TestMessageUpdatePreservesAndAppliesTimestamp(t *testing.T) {
+	ctx := context.Background()
+	sc := NewStateCache(DefaultConfig())
+
+	origTS := time.Date(2026, 1, 1, 8, 30, 0, 0, time.UTC)
+	if err := sc.ApplyGatewayEvent(ctx, "MESSAGE_CREATE", jsontext.Value(`{
+		"id": "1000",
+		"channel_id": "20",
+		"author": {"id": "50", "username": "alice", "discriminator": "0"},
+		"content": "v1",
+		"timestamp": "2026-01-01T08:30:00Z",
+		"type": 0
+	}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Partial update omitting timestamp preserves existing Timestamp.
+	if err := sc.ApplyGatewayEvent(ctx, "MESSAGE_UPDATE", jsontext.Value(`{
+		"id": "1000",
+		"channel_id": "20",
+		"content": "v2",
+		"edited_timestamp": "2026-01-01T08:35:00Z"
+	}`)); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok, _ := sc.Messages.Get(ctx, CompositeKey{ScopeID: 20, EntityID: 1000})
+	if !ok || !msg.Timestamp.Equal(origTS) || msg.Content != "v2" {
+		t.Fatalf("after partial update = %+v, want preserved Timestamp=%v", msg, origTS)
+	}
+
+	// Update providing a new timestamp updates it.
+	newTS := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	if err := sc.ApplyGatewayEvent(ctx, "MESSAGE_UPDATE", jsontext.Value(`{
+		"id": "1000",
+		"channel_id": "20",
+		"timestamp": "2026-01-01T09:00:00Z",
+		"type": 7
+	}`)); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok, _ = sc.Messages.Get(ctx, CompositeKey{ScopeID: 20, EntityID: 1000})
+	if !ok || !msg.Timestamp.Equal(newTS) || msg.Type != types.MessageType(7) {
+		t.Fatalf("after timestamp update = %+v, want Timestamp=%v Type=7", msg, newTS)
+	}
+}
+
+func TestGuildCreateReconcilesDeletedRolesAndEmojis(t *testing.T) {
+	ctx := context.Background()
+	sc := NewStateCache(DefaultConfig())
+
+	firstCreate := jsontext.Value(`{
+		"id": "10",
+		"name": "Go Guild",
+		"owner_id": "1",
+		"roles": [
+			{"id": "1", "name": "@everyone"},
+			{"id": "2", "name": "TempRole"}
+		],
+		"emojis": [
+			{"id": "10", "name": "keep"},
+			{"id": "20", "name": "deleted"}
+		]
+	}`)
+	if err := sc.ApplyGatewayEvent(ctx, "GUILD_CREATE", firstCreate); err != nil {
+		t.Fatal(err)
+	}
+
+	g, ok, _ := sc.Guilds.Get(ctx, 10)
+	if !ok || g.Roles != nil || g.Emojis != nil {
+		t.Fatalf("expected GuildData to omit Roles/Emojis slices (single source of truth in scoped stores), got ok=%v roles=%v emojis=%v", ok, g.Roles, g.Emojis)
+	}
+	if _, ok, _ := sc.Roles.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 2}); !ok {
+		t.Fatal("expected role 2 cached after first GUILD_CREATE")
+	}
+	if _, ok, _ := sc.Emojis.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 20}); !ok {
+		t.Fatal("expected emoji 20 cached after first GUILD_CREATE")
+	}
+
+	// Simulate reconnect after role 2 and emoji 20 were deleted offline.
+	secondCreate := jsontext.Value(`{
+		"id": "10",
+		"name": "Go Guild",
+		"owner_id": "1",
+		"roles": [
+			{"id": "1", "name": "@everyone"}
+		],
+		"emojis": [
+			{"id": "10", "name": "keep"}
+		]
+	}`)
+	if err := sc.ApplyGatewayEvent(ctx, "GUILD_CREATE", secondCreate); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok, _ := sc.Roles.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 1}); !ok {
+		t.Fatal("expected role 1 to remain cached")
+	}
+	if _, ok, _ := sc.Roles.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 2}); ok {
+		t.Fatal("expected offline-deleted role 2 to be removed on second GUILD_CREATE")
+	}
+	if _, ok, _ := sc.Emojis.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 10}); !ok {
+		t.Fatal("expected emoji 10 to remain cached")
+	}
+	if _, ok, _ := sc.Emojis.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 20}); ok {
+		t.Fatal("expected offline-deleted emoji 20 to be removed on second GUILD_CREATE")
+	}
+}
