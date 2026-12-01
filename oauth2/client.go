@@ -22,6 +22,8 @@ type Config struct {
 	AuthorizeURL string
 	REST         *rest.Client
 	RESTOptions  []rest.ClientOption
+	StateStore   StateStore
+	StateTTL     time.Duration
 	Logger       *slog.Logger
 	Clock        func() time.Time
 }
@@ -97,6 +99,28 @@ func WithClock(clock func() time.Time) ClientOption {
 	}
 }
 
+// WithStateStore replaces the default bounded in-memory CSRF/PKCE state store.
+func WithStateStore(store StateStore) ClientOption {
+	return func(c *Config) error {
+		if store == nil {
+			return errors.New("oauth2: state store cannot be nil")
+		}
+		c.StateStore = store
+		return nil
+	}
+}
+
+// WithStateTTL configures how long generated OAuth2 state entries remain valid (defaults to 10m).
+func WithStateTTL(ttl time.Duration) ClientOption {
+	return func(c *Config) error {
+		if ttl <= 0 {
+			return errors.New("oauth2: state TTL must be positive")
+		}
+		c.StateTTL = ttl
+		return nil
+	}
+}
+
 // Client orchestrates Discord API v10 OAuth2 authorization, token grants,
 // Bearer API requests, and optional HTTP handlers.
 type Client struct {
@@ -106,6 +130,8 @@ type Client struct {
 	scopes       []types.OAuth2Scope
 	authorizeURL string
 	rest         *rest.Client
+	stateStore   StateStore
+	stateTTL     time.Duration
 	logger       *slog.Logger
 	now          func() time.Time
 }
@@ -118,6 +144,7 @@ func New(clientID snowflake.ID, clientSecret string, opts ...ClientOption) (*Cli
 	}
 	cfg := Config{
 		AuthorizeURL: DefaultAuthorizeURL,
+		StateTTL:     DefaultStateTTL,
 		Logger:       slog.New(slog.DiscardHandler),
 		Clock:        time.Now,
 	}
@@ -135,6 +162,14 @@ func New(clientID snowflake.ID, clientSecret string, opts ...ClientOption) (*Cli
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
+	if cfg.StateTTL <= 0 {
+		cfg.StateTTL = DefaultStateTTL
+	}
+	if cfg.StateStore == nil {
+		mem := NewMemoryStateStore(DefaultMaxStateEntries)
+		mem.now = cfg.Clock
+		cfg.StateStore = mem
+	}
 
 	restClient := cfg.REST
 	if restClient == nil {
@@ -149,6 +184,8 @@ func New(clientID snowflake.ID, clientSecret string, opts ...ClientOption) (*Cli
 		scopes:       slices.Clone(cfg.Scopes),
 		authorizeURL: cfg.AuthorizeURL,
 		rest:         restClient,
+		stateStore:   cfg.StateStore,
+		stateTTL:     cfg.StateTTL,
 		logger:       cfg.Logger,
 		now:          cfg.Clock,
 	}, nil
