@@ -2,6 +2,7 @@ package discord
 
 import (
 	"cmp"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -122,25 +123,177 @@ func RequirePermissionsMiddleware(required Permissions) MiddlewareFunc {
 	}
 }
 
+const defaultMaxCooldownKeys = 100_000
+
+// CooldownStore backs CooldownMiddlewareWithOptions, allowing deployments to
+// replace the default bounded in-memory store with a shared backend (e.g. Redis).
+type CooldownStore interface {
+	Allow(ctx context.Context, key string, d time.Duration) (ok bool, retryIn time.Duration, err error)
+}
+
+type cooldownConfig struct {
+	keyFn   func(*InteractionContext) string
+	maxKeys int
+	store   CooldownStore
+	logger  *slog.Logger
+}
+
+// CooldownOption configures CooldownMiddlewareWithOptions.
+type CooldownOption func(*cooldownConfig)
+
+// WithCooldownKeyFunc overrides the rate-limit key builder for CooldownMiddlewareWithOptions.
+func WithCooldownKeyFunc(fn func(*InteractionContext) string) CooldownOption {
+	return func(c *cooldownConfig) {
+		c.keyFn = fn
+	}
+}
+
+// WithCooldownMaxKeys sets the maximum number of active keys retained by the default
+// in-memory store before evicting the entries closest to expiry (defaults to 100,000).
+// Non-positive values are ignored.
+func WithCooldownMaxKeys(maxKeys int) CooldownOption {
+	return func(c *cooldownConfig) {
+		if maxKeys > 0 {
+			c.maxKeys = maxKeys
+		}
+	}
+}
+
+// WithCooldownStore replaces the default in-memory cooldown store with a custom backend.
+func WithCooldownStore(store CooldownStore) CooldownOption {
+	return func(c *cooldownConfig) {
+		c.store = store
+	}
+}
+
+// WithCooldownLogger sets the logger used when the in-memory cooldown store evicts live entries.
+func WithCooldownLogger(logger *slog.Logger) CooldownOption {
+	return func(c *cooldownConfig) {
+		c.logger = logger
+	}
+}
+
+type cooldownEntry struct {
+	key      string
+	lastUsed time.Time
+}
+
+type memoryCooldownStore struct {
+	mu      sync.Mutex
+	maxKeys int
+	logger  *slog.Logger
+	entries map[string]*list.Element
+	order   *list.List // newest at front, oldest at back
+}
+
+func newMemoryCooldownStore(maxKeys int, logger *slog.Logger) *memoryCooldownStore {
+	if maxKeys <= 0 {
+		maxKeys = defaultMaxCooldownKeys
+	}
+	return &memoryCooldownStore{
+		maxKeys: maxKeys,
+		logger:  logger,
+		entries: make(map[string]*list.Element),
+		order:   list.New(),
+	}
+}
+
+func (s *memoryCooldownStore) Allow(ctx context.Context, key string, d time.Duration) (bool, time.Duration, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, 0, err
+		}
+	}
+
+	s.mu.Lock()
+	if s.entries == nil {
+		s.entries = make(map[string]*list.Element)
+		s.order = list.New()
+	}
+	now := time.Now()
+	if elem, ok := s.entries[key]; ok {
+		ent := elem.Value.(*cooldownEntry)
+		if elapsed := now.Sub(ent.lastUsed); elapsed < d {
+			s.mu.Unlock()
+			return false, d - elapsed, nil
+		}
+		ent.lastUsed = now
+		s.order.MoveToFront(elem)
+	} else {
+		elem := s.order.PushFront(&cooldownEntry{
+			key:      key,
+			lastUsed: now,
+		})
+		s.entries[key] = elem
+	}
+
+	// Entries stay ordered by lastUsed (all share duration d), so expired entries sit at Back.
+	for back := s.order.Back(); back != nil; back = s.order.Back() {
+		ent := back.Value.(*cooldownEntry)
+		if now.Sub(ent.lastUsed) < d {
+			break
+		}
+		s.order.Remove(back)
+		delete(s.entries, ent.key)
+	}
+
+	evicted := 0
+	if s.maxKeys > 0 && len(s.entries) > s.maxKeys {
+		target := max(1, s.maxKeys*9/10)
+		for len(s.entries) > target {
+			back := s.order.Back()
+			if back == nil {
+				break
+			}
+			ent := back.Value.(*cooldownEntry)
+			s.order.Remove(back)
+			delete(s.entries, ent.key)
+			evicted++
+		}
+	}
+	maxKeys := s.maxKeys
+	s.mu.Unlock()
+
+	if evicted > 0 && s.logger != nil {
+		s.logger.Warn("cooldown store capacity reached, evicted oldest entries", "evicted", evicted, "max_keys", maxKeys)
+	}
+	return true, 0, nil
+}
+
 // CooldownMiddleware rate-limits interaction execution per key over duration d.
 // When keyFn is omitted or nil, the key defaults to "<type>:<command>:<customID>:<userID>".
 func CooldownMiddleware(d time.Duration, keyFn ...func(*InteractionContext) string) MiddlewareFunc {
-	var customKey func(*InteractionContext) string
-	if len(keyFn) > 0 {
-		customKey = keyFn[0]
+	var opts []CooldownOption
+	if len(keyFn) > 0 && keyFn[0] != nil {
+		opts = append(opts, WithCooldownKeyFunc(keyFn[0]))
 	}
-	var mu sync.Mutex
-	lastUsed := make(map[string]time.Time)
-	var nextSweep time.Time
-	const maxCooldownKeys = 100_000
+	return CooldownMiddlewareWithOptions(d, opts...)
+}
+
+// CooldownMiddlewareWithOptions rate-limits interaction execution per key over duration d
+// with configurable eviction limits, logging, and pluggable CooldownStore backends.
+func CooldownMiddlewareWithOptions(d time.Duration, opts ...CooldownOption) MiddlewareFunc {
+	cfg := cooldownConfig{
+		maxKeys: defaultMaxCooldownKeys,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	store := cfg.store
+	if store == nil {
+		store = newMemoryCooldownStore(cfg.maxKeys, cfg.logger)
+	}
+
 	return func(next HandlerFunc) HandlerFunc {
 		return func(c *InteractionContext) error {
 			if d <= 0 {
 				return next(c)
 			}
 			var key string
-			if customKey != nil {
-				key = customKey(c)
+			if cfg.keyFn != nil {
+				key = cfg.keyFn(c)
 			}
 			if key == "" && c != nil && c.Interaction != nil {
 				var uid Snowflake
@@ -149,28 +302,21 @@ func CooldownMiddleware(d time.Duration, keyFn ...func(*InteractionContext) stri
 				}
 				key = fmt.Sprintf("%d:%s:%s:%d", c.Type(), c.CommandName(), c.CustomID(), uid)
 			}
-			now := time.Now()
-			mu.Lock()
-			if ts, ok := lastUsed[key]; ok {
-				if elapsed := now.Sub(ts); elapsed < d {
-					mu.Unlock()
-					return fmt.Errorf("%w: retry in %s", ErrCooldownActive, (d - elapsed).Round(time.Millisecond))
-				}
+
+			ctx := context.Background()
+			if c != nil {
+				ctx = c.Context()
 			}
-			lastUsed[key] = now
-			if now.After(nextSweep) || len(lastUsed) > maxCooldownKeys {
-				for k, ts := range lastUsed {
-					if now.Sub(ts) >= d {
-						delete(lastUsed, k)
-					}
-				}
-				if len(lastUsed) > maxCooldownKeys {
-					clear(lastUsed)
-					lastUsed[key] = now
-				}
-				nextSweep = now.Add(max(d, time.Second))
+			ok, retryIn, err := store.Allow(ctx, key, d)
+			if err != nil {
+				return err
 			}
-			mu.Unlock()
+			if !ok {
+				if retryIn < 0 {
+					retryIn = 0
+				}
+				return fmt.Errorf("%w: retry in %s", ErrCooldownActive, retryIn.Round(time.Millisecond))
+			}
 			return next(c)
 		}
 	}
