@@ -24,6 +24,7 @@ All packages below live in the [discordgox](https://pkg.go.dev/github.com/discor
 - [`discord`](.) (root package): top-level `Client`, event dispatcher, interaction `Router`, live sub-managers, and voice orchestration.
 - [`rest`](rest): standalone Discord REST API v10 client, dynamic `X-RateLimit-Bucket` coalescing, streaming multipart uploads, and `iter.Seq2` paginators.
 - [`gateway`](gateway): multi-shard Gateway v10 WebSocket manager, `zstd-stream`/`zlib-stream` compression, `SessionStore`, and `IdentifyThrottler`.
+- [`oauth2`](oauth2): pure-Go Discord OAuth2 client, PKCE (S256), CSRF `StateStore`, single-flight `TokenStore`, Bearer helpers, and `net/http` handlers.
 - [`cache`](cache): 32-shard LRU/TTL `MemoryStore`, `ScopedStore` secondary indexes, `WithSafeClones`, and `Sweeper`.
 - [`builders`](builders): validated payload builders for embeds, messages, commands, components, Components v2, modals, polls, channels, roles, and AutoMod rules.
 - [`router`](router): parametric custom ID matcher and `WebhookHandler` with Ed25519 request verification.
@@ -105,7 +106,7 @@ func main() {
 
 ## Examples
 
-Runnable examples for Gateway bots, slash commands, Components v2, modals, collectors, standalone REST pagination, Ed25519 HTTP webhooks, caching, and sharding live in [`_examples/README.md`](_examples/README.md):
+Runnable examples for Gateway bots, slash commands, Components v2, modals, collectors, standalone REST pagination, Ed25519 HTTP webhooks, caching, sharding, and OAuth2 live in [`_examples/README.md`](_examples/README.md):
 
 - [Ping Pong](_examples/ping_pong/main.go): basic Gateway events and message replies
 - [Slash Commands](_examples/slash_commands/main.go): `Router`, subcommands, autocomplete, context menus, and `SmartSync`
@@ -115,6 +116,7 @@ Runnable examples for Gateway bots, slash commands, Components v2, modals, colle
 - [Webhook Interactions](_examples/webhook_interactions/main.go): HTTP Ed25519 webhook server
 - [Cache and Sub-Managers](_examples/cache_and_submanagers/main.go): `WithSafeClones`, `Sweeper`, `metrics.Funcs`, and live sub-managers
 - [Sharding](_examples/sharding/main.go): `zstd-stream` sharding, ordered workers, and `CloseResumable`
+- [OAuth2](_examples/oauth2/main.go): `net/http` login/callback handlers, PKCE S256, `MemoryTokenStore`, and Bearer `UserClient`
 
 ## Documentation
 
@@ -129,7 +131,8 @@ Read the guides in [docs/README.md](docs/README.md):
 7. [Cache and Sub-Managers](docs/cache-and-submanagers.md)
 8. [Permissions and Formatters](docs/permissions-and-formatters.md)
 9. [Sharding, Voice, and Observability](docs/sharding-voice-and-observability.md)
-10. [Architecture and Production Readiness](docs/architecture-and-production.md)
+10. [OAuth2](docs/oauth2.md)
+11. [Architecture and Production Readiness](docs/architecture-and-production.md)
 
 ## Contributing
 

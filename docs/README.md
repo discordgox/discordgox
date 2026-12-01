@@ -15,4 +15,5 @@ Reference guides for `github.com/discordgox/discordgox` targeting Go 1.27+ and D
 | [Cache and Sub-Managers](cache-and-submanagers.md) | 32-shard `MemoryStore`, `ScopedStore`, `WithSafeClones`, `Sweeper`, snapshot structs vs live sub-manager handles |
 | [Permissions and Formatters](permissions-and-formatters.md) | `bitfield.Permissions`, base/channel permission calculation, thread inheritance, timeouts, mentions, timestamps, escapers |
 | [Sharding, Voice, and Observability](sharding-voice-and-observability.md) | Multi-shard `Manager`, `SessionStore`, `IdentifyThrottler`, `CloseResumable`, `HandleRawDispatch`, Voice v8 & DAVE status, `metrics.Recorder` |
+| [OAuth2](oauth2.md) | `oauth2.Client`, PKCE (S256), CSRF `StateStore`, grants/revocation, single-flight `TokenStore`, `UserClient`, and `net/http` handlers |
 | [Architecture and Production](architecture-and-production.md) | 5-layer package DAG, JSON v1/v2 compatibility, planned submodules, production readiness checklist |

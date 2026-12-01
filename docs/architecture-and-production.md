@@ -9,7 +9,7 @@ Dependencies flow strictly downward with zero circular imports:
 1. **Layer 0 (Foundation)**: `snowflake`, `option`, `bitfield`, `formatters`, `collectors`, `metrics`
 2. **Layer 1 (Domain Models and Rules)**: `types`, `permissions`
 3. **Layer 2 (Transport, Storage, Builders)**: `rest`, `builders`, `cache`, `router`, `voice`
-4. **Layer 3 (Real-Time Sharding)**: `gateway`
+4. **Layer 3 (Real-Time Sharding & Auth)**: `gateway`, `oauth2`
 5. **Layer 4 (Orchestrator)**: Root `package discord`
 
 Subpackages never import root `discord`.
@@ -29,10 +29,10 @@ Core `go.mod` holds only `github.com/coder/websocket` and `github.com/klauspost/
 
 | Planned Submodule | Existing Integration Seam |
 | :--- | :--- |
-| `contrib/redis` (cache & gateway) | `cache.Store[K, V]`, `cache.ScopedStore[K, V]`, `gateway.SessionStore`, `gateway.IdentifyThrottler`, `WithMaxConcurrency`, `CloseResumable` |
+| `contrib/redis` (cache, gateway, oauth2) | `cache.Store[K, V]`, `cache.ScopedStore[K, V]`, `gateway.SessionStore`, `gateway.IdentifyThrottler`, `oauth2.StateStore`, `oauth2.TokenStore`, `WithMaxConcurrency`, `CloseResumable` |
 | `proxy` (centralized REST proxy) | `rest.WithDisableRateLimiter(true)`, `rest.WithBaseURL(...)`, `rest.WithHTTPClient(...)` |
 | `brokers` (NATS/Kafka fan-out) | `RawDispatchEvent`, `Client.HandleRawDispatch`, `WithReadOnlyCache(true)`, `WithApplicationID(...)` |
-| `oauth2` (user Bearer workflows) | `rest.WithAuthPrefix("Bearer")`, `rest.WithCustomAuth`, `rest.Request.FormURLEncoded`, per-auth `globalBuckets` in `rest.RateLimiter` |
+| `oauth2` (core module, zero extra deps) | Built-in Layer 3 package using `rest.WithCustomAuth`, `rest.Request.FormURLEncoded`, per-auth `globalBuckets` in `rest.RateLimiter`, plus pluggable `oauth2.StateStore` / `oauth2.TokenStore` |
 | `voice/dave` (MLS E2EE) | `voice.DAVEEngine` (and optional `voice.DAVEBufferEngine`) plugged into `JoinVoiceOptions.DAVEEngine` / `voice.Config.DAVEEngine` |
 
 ### Remaining Pre-`v1.0.0` Interface Considerations
