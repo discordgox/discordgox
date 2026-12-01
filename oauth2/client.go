@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/discordgox/discordgox/rest"
@@ -24,6 +25,7 @@ type Config struct {
 	RESTOptions  []rest.ClientOption
 	StateStore   StateStore
 	StateTTL     time.Duration
+	TokenStore   TokenStore
 	Logger       *slog.Logger
 	Clock        func() time.Time
 }
@@ -121,6 +123,17 @@ func WithStateTTL(ttl time.Duration) ClientOption {
 	}
 }
 
+// WithTokenStore configures persistent/shared token storage used by SaveToken, LoadToken, and TokenFor.
+func WithTokenStore(store TokenStore) ClientOption {
+	return func(c *Config) error {
+		if store == nil {
+			return errors.New("oauth2: token store cannot be nil")
+		}
+		c.TokenStore = store
+		return nil
+	}
+}
+
 // Client orchestrates Discord API v10 OAuth2 authorization, token grants,
 // Bearer API requests, and optional HTTP handlers.
 type Client struct {
@@ -132,8 +145,12 @@ type Client struct {
 	rest         *rest.Client
 	stateStore   StateStore
 	stateTTL     time.Duration
+	tokenStore   TokenStore
 	logger       *slog.Logger
 	now          func() time.Time
+
+	refreshMu sync.Mutex
+	inFlight  map[string]*refreshCall
 }
 
 // New initializes a Discord OAuth2 Client for application clientID.
@@ -186,8 +203,10 @@ func New(clientID snowflake.ID, clientSecret string, opts ...ClientOption) (*Cli
 		rest:         restClient,
 		stateStore:   cfg.StateStore,
 		stateTTL:     cfg.StateTTL,
+		tokenStore:   cfg.TokenStore,
 		logger:       cfg.Logger,
 		now:          cfg.Clock,
+		inFlight:     make(map[string]*refreshCall),
 	}, nil
 }
 
