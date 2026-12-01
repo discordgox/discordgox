@@ -40,7 +40,8 @@ type ManagerConfig struct {
 	SessionStore       SessionStore
 	Logger             *slog.Logger
 	Metrics            metrics.Recorder
-	Handler            DispatchHandler
+	Handler            DispatchHandler // Must return quickly when HandlerQueueSize == 0 so heartbeats are not delayed.
+	HandlerQueueSize   int             // Optional bounded per-shard async dispatch buffer; 0 runs Handler inline.
 	InitialPresence    *types.GatewayPresenceUpdateData
 	IdentifyWindow     time.Duration
 	DialOptions        *websocket.DialOptions
@@ -95,6 +96,15 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	m.started = true
 	m.startMu.Unlock()
+
+	startedOK := false
+	defer func() {
+		if !startedOK {
+			m.startMu.Lock()
+			m.started = false
+			m.startMu.Unlock()
+		}
+	}()
 
 	gatewayURL := m.config.GatewayURL
 	shardCount := m.config.ShardCount
@@ -154,6 +164,7 @@ func (m *Manager) Start(ctx context.Context) error {
 			Logger:             m.logger,
 			Metrics:            m.config.Metrics,
 			Handler:            m.config.Handler,
+			HandlerQueueSize:   m.config.HandlerQueueSize,
 			InitialPresence:    m.config.InitialPresence,
 			DialOptions:        m.config.DialOptions,
 			InitialJitterFunc:  m.config.InitialJitterFunc,
@@ -190,6 +201,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		_ = m.Close(context.Background())
 		return errors.Join(errs...)
 	}
+	startedOK = true
 	return nil
 }
 

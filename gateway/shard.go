@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net/url"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,8 @@ import (
 // CloseCodeResuming is a non-1000 WebSocket close code used when disconnecting
 // with the intent to RESUME the Gateway session.
 const CloseCodeResuming websocket.StatusCode = 4200
+
+const maxShardSendsPerMinute = 115
 
 // ShardStatus represents the lifecycle state of a single Gateway shard.
 type ShardStatus uint32
@@ -97,10 +100,13 @@ type ShardConfig struct {
 	Throttler          IdentifyThrottler
 	Logger             *slog.Logger
 	Metrics            metrics.Recorder
-	Handler            DispatchHandler
-	LargeThreshold     int
-	InitialPresence    *types.GatewayPresenceUpdateData
-	DialOptions        *websocket.DialOptions
+	// Handler is invoked for each DISPATCH frame. When HandlerQueueSize == 0 it runs inline
+	// on the shard reader goroutine and must return quickly to avoid delaying HeartbeatACKs.
+	Handler          DispatchHandler
+	HandlerQueueSize int // Optional bounded per-shard async dispatch buffer; 0 runs Handler inline.
+	LargeThreshold   int
+	InitialPresence  *types.GatewayPresenceUpdateData
+	DialOptions      *websocket.DialOptions
 
 	// Optional timing overrides (useful for deterministic testing).
 	InitialJitterFunc func(interval time.Duration) time.Duration
@@ -146,8 +152,11 @@ type Shard struct {
 
 	writeMu     sync.Mutex
 	sendMu      sync.Mutex
-	sendCount   int
-	sendResetAt time.Time
+	sendRing    [maxShardSendsPerMinute]time.Time
+	sendHead    int
+	sendLen     int
+	nowFunc     func() time.Time
+	sleepBudget func(context.Context, time.Duration) error
 
 	presenceMu      sync.RWMutex
 	currentPresence *types.GatewayPresenceUpdateData
@@ -212,7 +221,27 @@ func NewShard(cfg ShardConfig) *Shard {
 		readyCh:         make(chan struct{}),
 		done:            make(chan struct{}),
 		currentPresence: initPresence,
+		nowFunc:         time.Now,
+		sleepBudget:     defaultSleepBudget,
 	}
+}
+
+func defaultSleepBudget(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	}
+}
+
+func (s *Shard) now() time.Time {
+	if s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
 }
 
 // ID returns the shard's zero-based index.
@@ -355,28 +384,37 @@ func (s *Shard) Send(ctx context.Context, op types.GatewayOpcode, data any) erro
 }
 
 func (s *Shard) waitSendBudget(ctx context.Context) error {
-	const maxSendsPerMinute = 115
+	const window = time.Minute
+	sleep := s.sleepBudget
+	if sleep == nil {
+		sleep = defaultSleepBudget
+	}
 	for {
 		s.sendMu.Lock()
-		now := time.Now()
-		if s.sendResetAt.IsZero() || !now.Before(s.sendResetAt) {
-			s.sendResetAt = now.Add(time.Minute)
-			s.sendCount = 0
+		now := s.now()
+		for s.sendLen > 0 {
+			oldest := s.sendRing[s.sendHead]
+			if now.Sub(oldest) < window {
+				break
+			}
+			s.sendHead = (s.sendHead + 1) % maxShardSendsPerMinute
+			s.sendLen--
 		}
-		if s.sendCount < maxSendsPerMinute {
-			s.sendCount++
+		if s.sendLen < maxShardSendsPerMinute {
+			tail := (s.sendHead + s.sendLen) % maxShardSendsPerMinute
+			s.sendRing[tail] = now
+			s.sendLen++
 			s.sendMu.Unlock()
 			return nil
 		}
-		wait := s.sendResetAt.Sub(now)
+		wait := window - now.Sub(s.sendRing[s.sendHead])
 		s.sendMu.Unlock()
 
-		timer := time.NewTimer(wait)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
+		if wait <= 0 {
+			continue
+		}
+		if err := sleep(ctx, wait); err != nil {
+			return err
 		}
 	}
 }
@@ -412,9 +450,15 @@ func (s *Shard) writePayload(ctx context.Context, conn *websocket.Conn, op types
 }
 
 type connResult struct {
-	wasReady bool
-	fatalErr error
-	err      error
+	wasReady   bool
+	minBackoff time.Duration
+	fatalErr   error
+	err        error
+}
+
+type queuedDispatch struct {
+	typ  string
+	data jsontext.Value
 }
 
 func (s *Shard) runLoop(ctx context.Context) {
@@ -449,6 +493,9 @@ func (s *Shard) runLoop(ctx context.Context) {
 		if backoff > s.config.BackoffMax {
 			backoff = s.config.BackoffMax
 		}
+		if res.minBackoff > backoff {
+			backoff = res.minBackoff
+		}
 		s.status.Store(uint32(StatusReconnecting))
 		s.logger.Warn("gateway shard reconnecting", "shard", s.config.ShardID, "backoff", backoff, "err", res.err)
 
@@ -472,11 +519,27 @@ func (s *Shard) runConnection(parentCtx context.Context) connResult {
 
 	sess := s.loadSession(connCtx)
 	canResume := sess != nil && sess.SessionID != "" && sess.ResumeURL != ""
+	if canResume && sess.ShardCount > 0 && sess.ShardCount != s.config.ShardCount {
+		s.logger.Warn("discarding stored session with mismatched ShardCount",
+			"shard", s.config.ShardID,
+			"session_shard_count", sess.ShardCount,
+			"configured_shard_count", s.config.ShardCount,
+		)
+		_ = s.clearSession(context.Background())
+		canResume = false
+	}
 	if canResume {
 		if valErr := validateResumeURL(s.config.GatewayURL, sess.ResumeURL); valErr != nil {
 			s.logger.Warn("discarding invalid resume_gateway_url, falling back to primary gateway URL", "shard", s.config.ShardID, "err", valErr)
 			_ = s.clearSession(context.Background())
 			canResume = false
+		}
+	}
+
+	if !canResume {
+		s.status.Store(uint32(StatusIdentifying))
+		if err := s.throttler.WaitForIdentify(connCtx, s.config.ShardID); err != nil {
+			return connResult{err: fmt.Errorf("identify throttle: %w", err)}
 		}
 	}
 
@@ -542,6 +605,27 @@ func (s *Shard) runConnection(parentCtx context.Context) connResult {
 		s.heartbeatLoop(connCtx, conn, interval)
 	}()
 
+	var dispatchCh chan queuedDispatch
+	if s.config.Handler != nil && s.config.HandlerQueueSize > 0 {
+		dispatchCh = make(chan queuedDispatch, s.config.HandlerQueueSize)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case item := <-dispatchCh:
+					start := time.Now()
+					s.config.Handler(connCtx, s.config.ShardID, item.typ, item.data)
+					if s.config.Metrics != nil {
+						s.config.Metrics.OnGatewayEvent(s.config.ShardID, item.typ, time.Since(start))
+					}
+				case <-connCtx.Done():
+					return
+				}
+			}
+		}()
+	}
+
 	if canResume {
 		s.status.Store(uint32(StatusResuming))
 		s.seq.Store(sess.Sequence)
@@ -555,9 +639,6 @@ func (s *Shard) runConnection(parentCtx context.Context) connResult {
 		}
 	} else {
 		s.status.Store(uint32(StatusIdentifying))
-		if err := s.throttler.WaitForIdentify(connCtx, s.config.ShardID); err != nil {
-			return connResult{err: fmt.Errorf("identify throttle: %w", err)}
-		}
 		ident := types.IdentifyData{
 			Token:   s.config.Token,
 			Intents: s.config.Intents,
@@ -650,7 +731,8 @@ func (s *Shard) runConnection(parentCtx context.Context) connResult {
 				s.seq.Store(0)
 			}
 			_ = conn.Close(CloseCodeResuming, "invalid session")
-			return connResult{wasReady: wasReady}
+			minBackoff := time.Second + time.Duration(rand.Int64N(int64(4*time.Second)+1))
+			return connResult{wasReady: wasReady, minBackoff: minBackoff}
 
 		case types.GatewayOpDispatch:
 			if seq, ok := p.Seq.Get(); ok && seq > 0 {
@@ -700,10 +782,22 @@ func (s *Shard) runConnection(parentCtx context.Context) connResult {
 			}
 
 			if s.config.Handler != nil {
-				start := time.Now()
-				s.config.Handler(connCtx, s.config.ShardID, p.Type, p.Data)
-				if s.config.Metrics != nil {
-					s.config.Metrics.OnGatewayEvent(s.config.ShardID, p.Type, time.Since(start))
+				if dispatchCh != nil {
+					item := queuedDispatch{
+						typ:  p.Type,
+						data: jsontext.Value(slices.Clone(p.Data)),
+					}
+					select {
+					case dispatchCh <- item:
+					case <-connCtx.Done():
+						return connResult{wasReady: wasReady, err: connCtx.Err()}
+					}
+				} else {
+					start := time.Now()
+					s.config.Handler(connCtx, s.config.ShardID, p.Type, p.Data)
+					if s.config.Metrics != nil {
+						s.config.Metrics.OnGatewayEvent(s.config.ShardID, p.Type, time.Since(start))
+					}
 				}
 			}
 			if shouldMarkReady {

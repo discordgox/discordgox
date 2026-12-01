@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/coder/websocket"
 	"github.com/discordgox/discordgox/types"
@@ -31,19 +32,18 @@ func (l *limitedDecompReader) Read(p []byte) (int, error) {
 	if l.remaining < 0 {
 		return 0, ErrFrameTooLarge
 	}
-	if l.remaining == 0 {
-		var probe [1]byte
-		n, err := l.r.Read(probe[:])
-		if n > 0 {
-			l.remaining = -1
-			return 0, ErrFrameTooLarge
-		}
-		return 0, err
+	if len(p) == 0 {
+		return 0, nil
 	}
-	if int64(len(p)) > l.remaining {
-		p = p[:l.remaining]
+	if l.remaining < math.MaxInt64 && int64(len(p)) > l.remaining+1 {
+		p = p[:l.remaining+1]
 	}
 	n, err := l.r.Read(p)
+	if int64(n) > l.remaining {
+		allowed := int(l.remaining)
+		l.remaining = -1
+		return allowed, ErrFrameTooLarge
+	}
 	l.remaining -= int64(n)
 	return n, err
 }
