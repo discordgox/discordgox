@@ -265,6 +265,10 @@ func (l *Lease) Release(headers http.Header, statusCode int, retryAfterBody time
 		return
 	}
 
+	if statusCode == http.StatusTooManyRequests && scope == "shared" {
+		return
+	}
+
 	if l.bucket == nil {
 		return
 	}

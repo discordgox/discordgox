@@ -116,7 +116,7 @@ func TestStreamingMultipartRetryAndNonRewindableError(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c := New("Bot token", WithBaseURL(srv.URL+"/api"), WithRateLimitOffset(0), WithMaxRetries(2))
+		c := New("Bot token", WithBaseURL(srv.URL+"/api"), WithRateLimitOffset(0), WithMaxRetries(2), WithRetryNonIdempotent(true))
 		_, err := c.CreateMessage(t.Context(), 222, CreateMessageParams{
 			Files: []File{{
 				Name:   "pipe.bin",

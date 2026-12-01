@@ -10,7 +10,7 @@ import (
 
 const (
 	// Version is the semantic version of the discordgox module.
-	Version = "0.1.0"
+	Version = rest.Version
 
 	// APIVersion is the targeted Discord REST and Gateway API version.
 	APIVersion = 10
