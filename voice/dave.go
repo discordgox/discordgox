@@ -139,6 +139,17 @@ func (d *DAVECoordinator) availableLocked() bool {
 	return d.engine != nil && d.protocolVersion > 0 && !d.downgraded
 }
 
+// SetChannelID updates the channel ID associated with the DAVE session so
+// subsequent MLS reinitializations target the new channel after a channel move.
+func (d *DAVECoordinator) SetChannelID(channelID snowflake.ID) {
+	if d == nil || channelID == 0 {
+		return
+	}
+	d.mu.Lock()
+	d.channelID = channelID
+	d.mu.Unlock()
+}
+
 func (d *DAVECoordinator) reinitLocked() ([]byte, error) {
 	clear(d.pendingTransitions)
 	if d.engine == nil {

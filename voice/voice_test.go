@@ -9,11 +9,13 @@ import (
 	"encoding/binary"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -465,4 +467,429 @@ func mustJSON(t *testing.T, v any) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+type mockVoiceNode struct {
+	wsURL    string
+	udpSrv   *net.UDPConn
+	identCh  chan voice.IdentifyData
+	opusCh   chan []byte
+	closeAll func()
+}
+
+func startMockVoiceNode(t *testing.T, ssrc uint32) *mockVoiceNode {
+	t.Helper()
+
+	udpSrv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	secretKey := make([]byte, 32)
+	if _, err := rand.Read(secretKey); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	serverCipher, err := voice.NewAES256GCMRTPCipher(secretKey)
+	if err != nil {
+		t.Fatalf("NewAES256GCMRTPCipher: %v", err)
+	}
+
+	identCh := make(chan voice.IdentifyData, 8)
+	opusCh := make(chan []byte, 8)
+
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := udpSrv.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			pkt := buf[:n]
+			if n == voice.IPDiscoveryPacketSize && binary.BigEndian.Uint16(pkt[0:2]) == 1 {
+				var resp [voice.IPDiscoveryPacketSize]byte
+				binary.BigEndian.PutUint16(resp[0:2], 2)
+				binary.BigEndian.PutUint16(resp[2:4], 70)
+				copy(resp[4:8], pkt[4:8])
+				copy(resp[8:72], addr.IP.String())
+				binary.BigEndian.PutUint16(resp[72:74], uint16(addr.Port))
+				_, _ = udpSrv.WriteToUDP(resp[:], addr)
+				continue
+			}
+			if n > 12 && (pkt[0]>>6) == 2 {
+				if opened, err := serverCipher.OpenRTP(pkt); err == nil {
+					select {
+					case opusCh <- opened.Payload:
+					default:
+					}
+				}
+			}
+		}
+	}()
+
+	udpPort := udpSrv.LocalAddr().(*net.UDPAddr).Port
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+
+		hello, _ := jsonv2.Marshal(map[string]any{"op": voice.OpHello, "d": map[string]any{"heartbeat_interval": 2000}})
+		_ = conn.Write(ctx, websocket.MessageText, hello)
+
+		for {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var pkt voice.VoicePacket
+			if err := jsonv2.Unmarshal(raw, &pkt); err != nil {
+				continue
+			}
+			switch pkt.Op {
+			case voice.OpHeartbeat:
+				ack, _ := jsonv2.Marshal(map[string]any{"op": voice.OpHeartbeatACK, "d": nil})
+				_ = conn.Write(ctx, websocket.MessageText, ack)
+			case voice.OpIdentify:
+				var id voice.IdentifyData
+				_ = jsonv2.Unmarshal(pkt.Data, &id)
+				select {
+				case identCh <- id:
+				default:
+				}
+				ready, _ := jsonv2.Marshal(map[string]any{
+					"op": voice.OpReady,
+					"d": map[string]any{
+						"ssrc":  ssrc,
+						"ip":    "127.0.0.1",
+						"port":  udpPort,
+						"modes": []string{string(voice.EncryptionAEADAES256GCMRTPSize)},
+					},
+				})
+				_ = conn.Write(ctx, websocket.MessageText, ready)
+			case voice.OpSelectProtocol:
+				descRaw, _ := jsonv2.Marshal(voice.VoicePacket{
+					Op: voice.OpSessionDescription,
+					Data: mustJSON(t, voice.SessionDescriptionData{
+						Mode:      voice.EncryptionAEADAES256GCMRTPSize,
+						SecretKey: voice.SecretKey(secretKey),
+					}),
+				})
+				_ = conn.Write(ctx, websocket.MessageText, descRaw)
+			}
+		}
+	}))
+
+	node := &mockVoiceNode{
+		wsURL:   "ws" + strings.TrimPrefix(wsSrv.URL, "http"),
+		udpSrv:  udpSrv,
+		identCh: identCh,
+		opusCh:  opusCh,
+		closeAll: func() {
+			wsSrv.Close()
+			_ = udpSrv.Close()
+		},
+	}
+	t.Cleanup(node.closeAll)
+	return node
+}
+
+type captureWarnHandler struct {
+	mu      sync.Mutex
+	records []string
+	notify  chan struct{}
+}
+
+func (h *captureWarnHandler) Enabled(_ context.Context, lvl slog.Level) bool {
+	return lvl >= slog.LevelWarn
+}
+
+func (h *captureWarnHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	h.records = append(h.records, r.Message)
+	h.mu.Unlock()
+	select {
+	case h.notify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (h *captureWarnHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *captureWarnHandler) WithGroup(string) slog.Handler      { return h }
+
+func TestVoiceConnectionUpdateServerAndSession(t *testing.T) {
+	t.Parallel()
+
+	node1 := startMockVoiceNode(t, 1111)
+	node2 := startMockVoiceNode(t, 2222)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+
+	vc := voice.NewConnection(voice.Config{
+		GuildID:   10,
+		ChannelID: 20,
+		UserID:    30,
+		SessionID: "vsess-1",
+		Token:     "vtok-1",
+		Endpoint:  node1.wsURL,
+	})
+	if err := vc.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = vc.Close(context.Background()) }()
+
+	<-node1.identCh
+	if err := vc.SendOpus([]byte("audio-1")); err != nil {
+		t.Fatalf("SendOpus(node1): %v", err)
+	}
+	select {
+	case got := <-node1.opusCh:
+		if string(got) != "audio-1" {
+			t.Fatalf("node1 got %q, want audio-1", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for audio on node1")
+	}
+
+	// Moving channels within the same session_id updates ChannelID without dropping WS.
+	if err := vc.UpdateSession(21, "vsess-1"); err != nil {
+		t.Fatalf("UpdateSession(same): %v", err)
+	}
+	if vc.ChannelID() != 21 {
+		t.Fatalf("ChannelID = %d, want 21", vc.ChannelID())
+	}
+
+	// Server migration dials node2 immediately with the updated token.
+	if err := vc.UpdateServer(node2.wsURL, "vtok-2"); err != nil {
+		t.Fatalf("UpdateServer: %v", err)
+	}
+	select {
+	case id := <-node2.identCh:
+		if id.Token != "vtok-2" || id.SessionID != "vsess-1" {
+			t.Fatalf("node2 Identify = %+v, want token=vtok-2 session=vsess-1", id)
+		}
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for node2 OpIdentify after UpdateServer")
+	}
+	if vc.Endpoint() != node2.wsURL {
+		t.Fatalf("Endpoint = %q, want %q", vc.Endpoint(), node2.wsURL)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := vc.SendOpus([]byte("audio-2")); err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	select {
+	case got := <-node2.opusCh:
+		if string(got) != "audio-2" {
+			t.Fatalf("node2 got %q, want audio-2", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for audio on node2 after UpdateServer")
+	}
+
+	// Changing session_id triggers a fresh Identify carrying the new session_id.
+	if err := vc.UpdateSession(22, "vsess-2"); err != nil {
+		t.Fatalf("UpdateSession(new): %v", err)
+	}
+	select {
+	case id := <-node2.identCh:
+		if id.SessionID != "vsess-2" {
+			t.Fatalf("second node2 Identify session = %q, want vsess-2", id.SessionID)
+		}
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for Identify after UpdateSession")
+	}
+	if vc.ChannelID() != 22 || vc.SessionID() != "vsess-2" {
+		t.Fatalf("post-update identifiers = (ch=%d, sess=%q)", vc.ChannelID(), vc.SessionID())
+	}
+}
+
+func TestVoiceConnectionUDPReadErrorTriggersLoggedReconnect(t *testing.T) {
+	t.Parallel()
+
+	startUDP := func(ssrc uint32) (*net.UDPConn, []byte, chan []byte) {
+		srv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		key := make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			t.Fatalf("rand.Read: %v", err)
+		}
+		sc, err := voice.NewAES256GCMRTPCipher(key)
+		if err != nil {
+			t.Fatalf("NewAES256GCMRTPCipher: %v", err)
+		}
+		opusCh := make(chan []byte, 4)
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				n, addr, err := srv.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				pkt := buf[:n]
+				if n == voice.IPDiscoveryPacketSize && binary.BigEndian.Uint16(pkt[0:2]) == 1 {
+					var resp [voice.IPDiscoveryPacketSize]byte
+					binary.BigEndian.PutUint16(resp[0:2], 2)
+					binary.BigEndian.PutUint16(resp[2:4], 70)
+					copy(resp[4:8], pkt[4:8])
+					copy(resp[8:72], addr.IP.String())
+					binary.BigEndian.PutUint16(resp[72:74], uint16(addr.Port))
+					_, _ = srv.WriteToUDP(resp[:], addr)
+					continue
+				}
+				if n > 12 && (pkt[0]>>6) == 2 {
+					if opened, err := sc.OpenRTP(pkt); err == nil {
+						select {
+						case opusCh <- opened.Payload:
+						default:
+						}
+					}
+				}
+			}
+		}()
+		return srv, key, opusCh
+	}
+
+	udpSrv1, key1, opus1 := startUDP(1010)
+	defer udpSrv1.Close()
+	udpSrv2, key2, opus2 := startUDP(2020)
+	defer udpSrv2.Close()
+
+	var identCount atomic.Int32
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+
+		hello, _ := jsonv2.Marshal(map[string]any{"op": voice.OpHello, "d": map[string]any{"heartbeat_interval": 2000}})
+		_ = conn.Write(ctx, websocket.MessageText, hello)
+
+		var activeKey []byte
+		for {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var pkt voice.VoicePacket
+			if err := jsonv2.Unmarshal(raw, &pkt); err != nil {
+				continue
+			}
+			switch pkt.Op {
+			case voice.OpHeartbeat:
+				ack, _ := jsonv2.Marshal(map[string]any{"op": voice.OpHeartbeatACK, "d": nil})
+				_ = conn.Write(ctx, websocket.MessageText, ack)
+			case voice.OpIdentify:
+				n := identCount.Add(1)
+				var ssrc uint32 = 1010
+				port := udpSrv1.LocalAddr().(*net.UDPAddr).Port
+				activeKey = key1
+				if n >= 2 {
+					ssrc = 2020
+					port = udpSrv2.LocalAddr().(*net.UDPAddr).Port
+					activeKey = key2
+				}
+				ready, _ := jsonv2.Marshal(map[string]any{
+					"op": voice.OpReady,
+					"d": map[string]any{
+						"ssrc":  ssrc,
+						"ip":    "127.0.0.1",
+						"port":  port,
+						"modes": []string{string(voice.EncryptionAEADAES256GCMRTPSize)},
+					},
+				})
+				_ = conn.Write(ctx, websocket.MessageText, ready)
+			case voice.OpSelectProtocol:
+				descRaw, _ := jsonv2.Marshal(voice.VoicePacket{
+					Op: voice.OpSessionDescription,
+					Data: mustJSON(t, voice.SessionDescriptionData{
+						Mode:      voice.EncryptionAEADAES256GCMRTPSize,
+						SecretKey: voice.SecretKey(activeKey),
+					}),
+				})
+				_ = conn.Write(ctx, websocket.MessageText, descRaw)
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	warnHandler := &captureWarnHandler{notify: make(chan struct{}, 8)}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+
+	vc := voice.NewConnection(voice.Config{
+		GuildID:   10,
+		ChannelID: 20,
+		UserID:    30,
+		SessionID: "vsess",
+		Token:     "vtok",
+		Endpoint:  "ws" + strings.TrimPrefix(wsSrv.URL, "http"),
+		Logger:    slog.New(warnHandler),
+	})
+	if err := vc.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = vc.Close(context.Background()) }()
+
+	if err := vc.SendOpus([]byte("udp-ok-1")); err != nil {
+		t.Fatalf("SendOpus initial: %v", err)
+	}
+	select {
+	case got := <-opus1:
+		if string(got) != "udp-ok-1" {
+			t.Fatalf("udpSrv1 got %q", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for initial opus")
+	}
+
+	// Closing udpSrv1 and writing probes generates ICMP ECONNREFUSED on udpReadLoop.
+	_ = udpSrv1.Close()
+	probeTicker := time.NewTicker(15 * time.Millisecond)
+	defer probeTicker.Stop()
+probeLoop:
+	for {
+		_ = vc.SendOpus([]byte("probe"))
+		select {
+		case <-warnHandler.notify:
+			break probeLoop
+		case <-probeTicker.C:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for Warn log after UDP socket failure")
+		}
+	}
+
+	warnHandler.mu.Lock()
+	logged := strings.Join(warnHandler.records, "; ")
+	warnHandler.mu.Unlock()
+	if !strings.Contains(logged, "UDP read error") {
+		t.Fatalf("expected UDP read error warn log, got %q", logged)
+	}
+
+	// Reconnect opens udpSrv2 after fresh OpIdentify (#2).
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if identCount.Load() >= 2 && vc.SendOpus([]byte("udp-recovered-2")) == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	select {
+	case got := <-opus2:
+		if string(got) != "udp-recovered-2" {
+			t.Fatalf("udpSrv2 got %q, want udp-recovered-2", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for recovered audio on udpSrv2")
+	}
 }

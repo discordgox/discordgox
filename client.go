@@ -313,8 +313,10 @@ type Client struct {
 	routerOnce sync.Once
 	router     *Router
 
-	voiceMu    sync.Mutex
-	voiceConns map[Snowflake]*voice.Connection
+	voiceMu           sync.Mutex
+	voiceConns        map[Snowflake]*voice.Connection
+	voiceJoining      map[Snowflake]int
+	voiceHandlersOnce sync.Once
 
 	chunkMu        sync.Mutex
 	chunkWaiters   map[string]*memberChunkWaiter
@@ -367,6 +369,7 @@ func New(token string, opts ...ClientOption) (*Client, error) {
 		onPanic:       cfg.onPanic,
 		handlers:      make(map[reflect.Type][]handlerEntry),
 		voiceConns:    make(map[Snowflake]*voice.Connection),
+		voiceJoining:  make(map[Snowflake]int),
 		chunkWaiters:  make(map[string]*memberChunkWaiter),
 		eventPool:     newChannelEventPool(cfg.orderedChannelWorkers, cfg.orderedChannelQueueSize, cfg.orderedChannelOverflow, cfg.logger),
 	}

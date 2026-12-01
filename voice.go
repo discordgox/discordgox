@@ -26,6 +26,80 @@ type voiceStateUpdatePayload struct {
 	SelfDeaf  bool                       `json:"self_deaf"`
 }
 
+func (c *Client) ensureVoiceHandlers() {
+	if c == nil {
+		return
+	}
+	c.voiceHandlersOnce.Do(func() {
+		On(c, c.handleVoiceStateUpdate)
+		On(c, c.handleVoiceServerUpdate)
+	})
+}
+
+func (c *Client) handleVoiceStateUpdate(ev *VoiceStateUpdateEvent) {
+	if c == nil || c.State == nil || ev == nil {
+		return
+	}
+	selfID := Snowflake(c.State.SelfUserID.Load())
+	guildID := ev.After.GuildID.ValueOr(0)
+	if selfID == 0 || guildID == 0 || ev.After.UserID != selfID {
+		return
+	}
+
+	chID, hasChan := ev.After.ChannelID.Get()
+	c.voiceMu.Lock()
+	if c.voiceJoining[guildID] > 0 {
+		c.voiceMu.Unlock()
+		return
+	}
+	vc := c.voiceConns[guildID]
+	if vc == nil {
+		c.voiceMu.Unlock()
+		return
+	}
+	if !hasChan || chID == 0 {
+		delete(c.voiceConns, guildID)
+		c.voiceMu.Unlock()
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = vc.Close(closeCtx)
+		return
+	}
+	c.voiceMu.Unlock()
+
+	if ev.After.SessionID == "" {
+		return
+	}
+	if err := vc.UpdateSession(chID, ev.After.SessionID); err != nil && vc.Status() != voice.StatusClosed && c.Logger != nil {
+		c.Logger.Warn("voice session update failed", "guild_id", guildID, "channel_id", chID, "err", err)
+	}
+}
+
+func (c *Client) handleVoiceServerUpdate(ev *VoiceServerUpdateEvent) {
+	if c == nil || ev == nil || ev.GuildID == 0 {
+		return
+	}
+
+	c.voiceMu.Lock()
+	if c.voiceJoining[ev.GuildID] > 0 {
+		c.voiceMu.Unlock()
+		return
+	}
+	vc := c.voiceConns[ev.GuildID]
+	c.voiceMu.Unlock()
+	if vc == nil {
+		return
+	}
+
+	ep, ok := ev.Endpoint.Get()
+	if !ok || ep == "" || ev.Token == "" {
+		return
+	}
+	if err := vc.UpdateServer(ep, ev.Token); err != nil && vc.Status() != voice.StatusClosed && c.Logger != nil {
+		c.Logger.Warn("voice server migration failed", "guild_id", ev.GuildID, "err", err)
+	}
+}
+
 // JoinVoice sends Gateway Opcode 4 VOICE_STATE_UPDATE, waits for both
 // VOICE_STATE_UPDATE (session_id) and VOICE_SERVER_UPDATE (token, endpoint),
 // and establishes a Voice v8 encrypted UDP connection to channelID.
@@ -40,6 +114,8 @@ func (c *Client) JoinVoice(ctx context.Context, guildID, channelID Snowflake, op
 	if selfID == 0 {
 		return nil, errors.New("discord: self user ID unavailable (client not READY)")
 	}
+
+	c.ensureVoiceHandlers()
 
 	var cfg JoinVoiceOptions
 	if len(opts) > 0 {
@@ -69,6 +145,22 @@ func (c *Client) JoinVoice(ctx context.Context, guildID, channelID Snowflake, op
 			readyOnce.Do(func() { close(bothReady) })
 		}
 	}
+
+	c.voiceMu.Lock()
+	c.voiceJoining[guildID]++
+	c.voiceMu.Unlock()
+	joined := false
+	defer func() {
+		if !joined {
+			c.voiceMu.Lock()
+			if n := c.voiceJoining[guildID]; n <= 1 {
+				delete(c.voiceJoining, guildID)
+			} else {
+				c.voiceJoining[guildID] = n - 1
+			}
+			c.voiceMu.Unlock()
+		}
+	}()
 
 	unsubState := On(c, func(ev *VoiceStateUpdateEvent) {
 		if ev == nil || ev.After.GuildID.ValueOr(0) != guildID || ev.After.UserID != selfID {
@@ -140,10 +232,20 @@ func (c *Client) JoinVoice(ctx context.Context, guildID, channelID Snowflake, op
 		return nil, err
 	}
 
+	unsubState()
+	unsubServer()
+
 	c.voiceMu.Lock()
+	if n := c.voiceJoining[guildID]; n <= 1 {
+		delete(c.voiceJoining, guildID)
+	} else {
+		c.voiceJoining[guildID] = n - 1
+	}
 	prev := c.voiceConns[guildID]
 	c.voiceConns[guildID] = vc
 	c.voiceMu.Unlock()
+	joined = true
+
 	if prev != nil {
 		_ = prev.Close(context.Background())
 	}
