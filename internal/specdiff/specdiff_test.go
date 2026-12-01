@@ -105,6 +105,7 @@ func TestPackageLayeringDAG(t *testing.T) {
 		"router":      2,
 		"voice":       2,
 		"gateway":     3,
+		"oauth2":      3,
 		".":           4,
 	}
 
