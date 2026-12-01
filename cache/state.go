@@ -313,7 +313,7 @@ func (s *StateCache) ApplyGatewayEvent(ctx context.Context, eventType string, da
 		if err := jsonv2.Unmarshal(data, &g); err != nil {
 			return fmt.Errorf("cache: decode %s: %w", eventType, err)
 		}
-		return s.upsertGuild(ctx, g)
+		return s.upsertGuild(ctx, g, eventType == "GUILD_CREATE")
 
 	case "GUILD_DELETE":
 		var ug types.UnavailableGuild
@@ -656,7 +656,7 @@ func (s *StateCache) ApplyGatewayEvent(ctx context.Context, eventType string, da
 	}
 }
 
-func (s *StateCache) upsertGuild(ctx context.Context, g types.GuildData) error {
+func (s *StateCache) upsertGuild(ctx context.Context, g types.GuildData, reconcile bool) error {
 	roles := g.Roles
 	emojis := g.Emojis
 	channels := g.Channels
@@ -672,14 +672,10 @@ func (s *StateCache) upsertGuild(ctx context.Context, g types.GuildData) error {
 		if !g.MemberCount.IsSome() {
 			g.MemberCount = existing.MemberCount
 		}
-		if g.Roles == nil {
-			g.Roles = existing.Roles
-		}
-		if g.Emojis == nil {
-			g.Emojis = existing.Emojis
-		}
 	}
 
+	g.Roles = nil
+	g.Emojis = nil
 	g.Channels = nil
 	g.Threads = nil
 	g.Members = nil
@@ -693,12 +689,47 @@ func (s *StateCache) upsertGuild(ctx context.Context, g types.GuildData) error {
 		return err
 	}
 
+	var incomingRoles map[snowflake.ID]struct{}
+	if reconcile {
+		incomingRoles = make(map[snowflake.ID]struct{}, len(roles))
+	}
 	for _, r := range roles {
+		if reconcile {
+			incomingRoles[r.ID] = struct{}{}
+		}
 		_ = s.Roles.Set(ctx, CompositeKey{ScopeID: g.ID, EntityID: r.ID}, r)
+	}
+	if reconcile {
+		if cachedRoles, err := s.GuildRoles(ctx, g.ID); err == nil {
+			for _, r := range cachedRoles {
+				if _, keep := incomingRoles[r.ID]; !keep {
+					_ = s.Roles.Delete(ctx, CompositeKey{ScopeID: g.ID, EntityID: r.ID})
+				}
+			}
+		}
+	}
+
+	var incomingEmojis map[snowflake.ID]struct{}
+	if reconcile {
+		incomingEmojis = make(map[snowflake.ID]struct{}, len(emojis))
 	}
 	for _, em := range emojis {
 		if eid, ok := em.ID.Get(); ok && eid != 0 {
+			if reconcile {
+				incomingEmojis[eid] = struct{}{}
+			}
 			_ = s.Emojis.Set(ctx, CompositeKey{ScopeID: g.ID, EntityID: eid}, em)
+		}
+	}
+	if reconcile {
+		if cachedEmojis, err := s.GuildEmojis(ctx, g.ID); err == nil {
+			for _, em := range cachedEmojis {
+				if eid, ok := em.ID.Get(); ok && eid != 0 {
+					if _, keep := incomingEmojis[eid]; !keep {
+						_ = s.Emojis.Delete(ctx, CompositeKey{ScopeID: g.ID, EntityID: eid})
+					}
+				}
+			}
 		}
 	}
 	for _, ch := range channels {
@@ -752,6 +783,7 @@ type partialMessageUpdate struct {
 	GuildID         option.Optional[snowflake.ID]           `json:"guild_id,omitzero"`
 	Author          *types.UserData                         `json:"author,omitzero"`
 	Content         option.Optional[string]                 `json:"content,omitzero"`
+	Timestamp       option.Optional[time.Time]              `json:"timestamp,omitzero"`
 	EditedTimestamp option.Nullable[time.Time]              `json:"edited_timestamp,omitzero"`
 	TTS             option.Optional[bool]                   `json:"tts,omitzero"`
 	MentionEveryone option.Optional[bool]                   `json:"mention_everyone,omitzero"`
@@ -760,6 +792,7 @@ type partialMessageUpdate struct {
 	Attachments     option.Optional[[]types.AttachmentData] `json:"attachments,omitzero"`
 	Embeds          option.Optional[[]types.EmbedData]      `json:"embeds,omitzero"`
 	Pinned          option.Optional[bool]                   `json:"pinned,omitzero"`
+	Type            option.Optional[types.MessageType]      `json:"type,omitzero"`
 	Flags           option.Optional[bitfield.MessageFlags]  `json:"flags,omitzero"`
 	Components      option.Optional[[]types.AnyComponent]   `json:"components,omitzero"`
 	Poll            *types.PollData                         `json:"poll,omitzero"`
@@ -776,7 +809,10 @@ func (s *StateCache) applyMessageUpdate(ctx context.Context, data jsontext.Value
 		return err
 	}
 	if !ok {
-		// Not previously cached: store whatever partial data arrived if Author is present, or store stub.
+		// Skip partial uncached updates (e.g. embed unfurls) so they do not evict complete cached messages.
+		if upd.Author == nil || !upd.Timestamp.IsSome() {
+			return nil
+		}
 		msg = types.MessageData{
 			ID:        upd.ID,
 			ChannelID: upd.ChannelID,
@@ -793,6 +829,9 @@ func (s *StateCache) applyMessageUpdate(ctx context.Context, data jsontext.Value
 	}
 	if v, ok := upd.Content.Unwrap(); ok {
 		msg.Content = v
+	}
+	if v, ok := upd.Timestamp.Unwrap(); ok {
+		msg.Timestamp = v
 	}
 	if !upd.EditedTimestamp.IsUndefined() {
 		msg.EditedTimestamp = upd.EditedTimestamp
@@ -817,6 +856,9 @@ func (s *StateCache) applyMessageUpdate(ctx context.Context, data jsontext.Value
 	}
 	if v, ok := upd.Pinned.Unwrap(); ok {
 		msg.Pinned = v
+	}
+	if v, ok := upd.Type.Unwrap(); ok {
+		msg.Type = v
 	}
 	if upd.Flags.IsSome() {
 		msg.Flags = upd.Flags

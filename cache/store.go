@@ -43,7 +43,7 @@ type Policy[K comparable, V any] struct {
 	TTL          time.Duration // 0 means no expiration.
 	ShardCount   int           // Defaults to 32 (clamped to 1 when MaxSize > 0 && MaxSize < 64).
 	RetainFilter func(key K, val V) bool
-	CloneFunc    func(val V) V // Optional deep-clone applied after lock release on read.
+	CloneFunc    func(val V) V // Optional deep-clone applied on write (Set) and after lock release on read (Get, Range).
 	EntityName   string
 	Metrics      metrics.Recorder
 }
@@ -232,6 +232,9 @@ func (m *MemoryStore[K, V]) Set(ctx context.Context, key K, val V) error {
 			m.onEvict(key)
 		}
 		return nil
+	}
+	if m.policy.CloneFunc != nil {
+		val = m.policy.CloneFunc(val)
 	}
 
 	now := time.Now()

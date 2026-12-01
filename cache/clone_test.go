@@ -115,6 +115,66 @@ func TestWithSafeClonesDeepIsolatesEntities(t *testing.T) {
 	if msg2.Embeds[0].Fields[0].Value != "b" || msg2.ReferencedMessage.Content != "parent" {
 		t.Fatalf("Message cache mutated: %+v", msg2)
 	}
+
+	// Mutating inputs after Set must not mutate cached Channels or Members either.
+	inChan := types.ChannelData{
+		ID:          chID + 1,
+		AppliedTags: []snowflake.ID{11, 22},
+	}
+	_ = st.Channels.Set(ctx, chID+1, inChan)
+	inChan.AppliedTags[0] = 777
+	ch3, _, _ := st.Channels.Get(ctx, chID+1)
+	if ch3.AppliedTags[0] != 11 {
+		t.Fatalf("Channel cache mutated via caller input after Set: %+v", ch3)
+	}
+
+	inMem := types.MemberData{
+		GuildID: guildID,
+		User:    &types.UserData{ID: userID + 1, Username: "bob"},
+		Roles:   []snowflake.ID{roleID},
+	}
+	_ = st.Members.Set(ctx, CompositeKey{ScopeID: guildID, EntityID: userID + 1}, inMem)
+	inMem.Roles[0] = 777
+	inMem.User.Username = "eve"
+	m3, _, _ := st.Members.Get(ctx, CompositeKey{ScopeID: guildID, EntityID: userID + 1})
+	if m3.Roles[0] != roleID || m3.User.Username != "bob" {
+		t.Fatalf("Member cache mutated via caller input after Set: %+v", m3)
+	}
+}
+
+func TestMemoryStoreSetClonesInput(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore[snowflake.ID, types.GuildData](Policy[snowflake.ID, types.GuildData]{
+		CloneFunc: CloneGuild,
+	})
+
+	guildID := snowflake.ID(101)
+	original := types.GuildData{
+		ID:       guildID,
+		Name:     "Original",
+		Features: []string{"COMMUNITY"},
+		Roles: []types.RoleData{
+			{ID: 1, Name: "Admin", Tags: &types.RoleTags{}},
+		},
+	}
+	if err := store.Set(ctx, guildID, original); err != nil {
+		t.Fatalf("Set error: %v", err)
+	}
+
+	// Mutate caller input after Set.
+	original.Features[0] = "MUTATED"
+	original.Roles[0].Name = "Hacked"
+
+	got, ok, err := store.Get(ctx, guildID)
+	if err != nil || !ok {
+		t.Fatalf("Get = (%v, %v), want ok", ok, err)
+	}
+	if got.Features[0] != "COMMUNITY" {
+		t.Fatalf("cached Features[0] mutated via Set input to %q", got.Features[0])
+	}
+	if got.Roles[0].Name != "Admin" {
+		t.Fatalf("cached Roles[0].Name mutated via Set input to %q", got.Roles[0].Name)
+	}
 }
 
 func TestMemoryStoreNilCloneFuncZeroAlloc(t *testing.T) {
