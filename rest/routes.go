@@ -751,3 +751,28 @@ func RouteSKUSubscriptions(skuID snowflake.ID) Route {
 func RouteSKUSubscription(skuID, subscriptionID snowflake.ID) Route {
 	return ParseRoute(http.MethodGet, fmt.Sprintf("/skus/%s/subscriptions/%s", skuID, subscriptionID))
 }
+
+// RouteOAuth2Token returns the route for POST /oauth2/token.
+func RouteOAuth2Token() Route {
+	return ParseRoute(http.MethodPost, "/oauth2/token")
+}
+
+// RouteOAuth2TokenRevoke returns the route for POST /oauth2/token/revoke.
+func RouteOAuth2TokenRevoke() Route {
+	return ParseRoute(http.MethodPost, "/oauth2/token/revoke")
+}
+
+// RouteOAuth2CurrentAuthorization returns the route for GET /oauth2/@me.
+func RouteOAuth2CurrentAuthorization() Route {
+	return ParseRoute(http.MethodGet, "/oauth2/@me")
+}
+
+// RouteCurrentUserConnections returns the route for GET /users/@me/connections.
+func RouteCurrentUserConnections() Route {
+	return ParseRoute(http.MethodGet, "/users/@me/connections")
+}
+
+// RouteCurrentUserApplicationRoleConnection returns the route for {method} /users/@me/applications/{application.id}/role-connection.
+func RouteCurrentUserApplicationRoleConnection(method string, appID snowflake.ID) Route {
+	return ParseRoute(method, fmt.Sprintf("/users/@me/applications/%s/role-connection", appID))
+}
