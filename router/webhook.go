@@ -207,10 +207,7 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			skew := time.Since(time.Unix(tsSec, 0))
-			if skew < 0 {
-				skew = -skew
-			}
-			if skew > h.maxTimestampSkew {
+			if skew < -h.maxTimestampSkew || skew > h.maxTimestampSkew {
 				http.Error(w, ErrStaleTimestamp.Error(), http.StatusUnauthorized)
 				return
 			}
