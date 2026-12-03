@@ -71,10 +71,10 @@ Discord voice channels enforce E2EE (DAVE, RFC 9420 MLS). Package `voice` implem
 
 `voice.DAVEEngine` includes lifecycle and participant/SSRC tracking hooks driven automatically by `voice.Connection`:
 
-- `Close() error` — invoked once when `Connection.Close` shuts down the voice session permanently (`Reset()` remains used between reconnects).
-- `AddUser(userID snowflake.ID) error` — invoked on `OpClientsConnect` (and synced on media activation).
-- `RemoveUser(userID snowflake.ID)` — invoked on `OpClientDisconnect`.
-- `AssignSSRCToCodec(ssrc uint32, codec uint8) error` — invoked on `OpSpeaking` and media activation (`voice.DAVECodecOpus`).
+- `Close() error`: invoked once when `Connection.Close` shuts down the voice session permanently (`Reset()` remains used between reconnects).
+- `AddUser(userID snowflake.ID) error`: invoked on `OpClientsConnect` (and synced on media activation).
+- `RemoveUser(userID snowflake.ID)`: invoked on `OpClientDisconnect`.
+- `AssignSSRCToCodec(ssrc uint32, codec uint8) error`: invoked on `OpSpeaking` and media activation (`voice.DAVECodecOpus`).
 
 Engines may additionally implement the optional `voice.DAVEBufferEngine` extension interface (`EncryptAudioTo(dst, opus []byte)` and `DecryptAudioTo(dst []byte, userID snowflake.ID, frame []byte)`) so `DAVECoordinator` reuses caller-provided buffers on the 20ms media path with zero heap allocations. Existing `DAVEEngine` implementations migrating from pre-release drafts only need to add `Close`, `AddUser`, `RemoveUser`, and `AssignSSRCToCodec` (and optionally implement `DAVEBufferEngine`).
 

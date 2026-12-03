@@ -69,5 +69,5 @@ Modular Go API/state design and rate-limit/gateway patterns were analyzed from
 
 ## Direct Go Dependencies
 
-- `github.com/coder/websocket` — ISC License
-- `github.com/klauspost/compress` — BSD 3-Clause / Apache-2.0 / MIT Licenses
+- `github.com/coder/websocket`: ISC License
+- `github.com/klauspost/compress`: BSD 3-Clause / Apache-2.0 / MIT Licenses
