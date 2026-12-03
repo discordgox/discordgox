@@ -579,8 +579,18 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 		sessCancel()
 	}()
 
+	shouldImmediateReconnect := func() bool {
+		return c.forceFreshIdent.Load() || (sessCtx.Err() != nil && parentCtx.Err() == nil)
+	}
+
 	fresh := c.forceFreshIdent.Swap(false)
 	endpoint, token, sessionID, _ := c.snapshotIdentifiers()
+	if strings.TrimSpace(endpoint) == "" {
+		return sessionResult{immediate: true}
+	}
+	if sessCtx.Err() != nil && parentCtx.Err() == nil {
+		return sessionResult{immediate: true}
+	}
 
 	wsURL, err := buildVoiceWSURL(endpoint)
 	if err != nil {
@@ -602,7 +612,7 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 	ws, _, err := websocket.Dial(dialCtx, wsURL, c.cfg.DialOptions)
 	dialCancel()
 	if err != nil {
-		return sessionResult{immediate: c.forceFreshIdent.Load()}
+		return sessionResult{immediate: shouldImmediateReconnect()}
 	}
 
 	ws.SetReadLimit(4 << 20)
@@ -618,7 +628,7 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 			Token:     token,
 			SeqAck:    c.seq.Load(),
 		}); err != nil {
-			return sessionResult{immediate: c.forceFreshIdent.Load()}
+			return sessionResult{immediate: shouldImmediateReconnect()}
 		}
 	} else {
 		c.status.Store(uint32(StatusIdentifying))
@@ -633,14 +643,14 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 			Token:                  token,
 			MaxDaveProtocolVersion: maxDave,
 		}); err != nil {
-			return sessionResult{immediate: c.forceFreshIdent.Load()}
+			return sessionResult{immediate: shouldImmediateReconnect()}
 		}
 	}
 
 	for {
 		msgType, raw, err := ws.Read(sessCtx)
 		if err != nil {
-			if c.forceFreshIdent.Load() || (sessCtx.Err() != nil && parentCtx.Err() == nil) {
+			if shouldImmediateReconnect() {
 				return sessionResult{immediate: true, wasReady: wasReady}
 			}
 			code := int(websocket.CloseStatus(err))
@@ -707,7 +717,7 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 				return sessionResult{fatalErr: fmt.Errorf("voice: decode OpReady: %w", err), wasReady: wasReady}
 			}
 			if err := c.setupUDPAndSelectProtocol(sessCtx, ws, ready); err != nil {
-				return sessionResult{immediate: c.forceFreshIdent.Load(), wasReady: wasReady}
+				return sessionResult{immediate: shouldImmediateReconnect(), wasReady: wasReady}
 			}
 
 		case OpSessionDescription:
@@ -716,7 +726,7 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 				return sessionResult{fatalErr: fmt.Errorf("voice: decode SessionDescription: %w", err), wasReady: wasReady}
 			}
 			if err := c.activateMedia(sessCtx, ws, desc, &wg); err != nil {
-				if c.forceFreshIdent.Load() || (sessCtx.Err() != nil && parentCtx.Err() == nil) {
+				if shouldImmediateReconnect() {
 					return sessionResult{immediate: true, wasReady: wasReady}
 				}
 				return sessionResult{fatalErr: err, wasReady: wasReady}

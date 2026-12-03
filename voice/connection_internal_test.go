@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/discordgox/discordgox/snowflake"
 )
@@ -97,4 +98,66 @@ func TestActivateMediaAbortsOnCancelOrNilUDP(t *testing.T) {
 		t.Fatalf("activateMedia mutated state with nil udpConn: status=%v dave=%v", vc.Status(), vc.currentDAVE())
 	}
 	wg.Wait()
+}
+
+func TestRunSessionEmptyEndpointReturnsImmediateNotFatal(t *testing.T) {
+	t.Parallel()
+
+	// 1. Calling runSession after Suspend cleared endpoint & set forceFreshIdent
+	// must not fail with fatalErr or permanently close the connection.
+	vc := NewConnection(Config{
+		GuildID:   1,
+		ChannelID: 2,
+		UserID:    3,
+		SessionID: "s",
+		Endpoint:  "wss://127.0.0.1:1",
+		Token:     "t",
+	})
+	if err := vc.Suspend(); err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	res := vc.runSession(context.Background())
+	if res.fatalErr != nil || !res.immediate {
+		t.Fatalf("runSession after Suspend = %+v, want fatalErr=nil, immediate=true", res)
+	}
+	if vc.Err() != nil || vc.Status() == StatusClosed {
+		t.Fatalf("connection entered fatal closed state: status=%v err=%v", vc.Status(), vc.Err())
+	}
+
+	// 2. Concurrent Suspend right at runLoop start must leave runLoop suspended (Done open, Err nil)
+	// until Close(ctx) shuts it down cleanly.
+	vc2 := NewConnection(Config{
+		GuildID:          1,
+		ChannelID:        2,
+		UserID:           3,
+		SessionID:        "s",
+		Endpoint:         "wss://127.0.0.1:1",
+		Token:            "t",
+		HandshakeTimeout: 200 * time.Millisecond,
+	})
+	runCtx, runCancel := context.WithCancel(context.Background())
+	vc2.startMu.Lock()
+	vc2.runCancel = runCancel
+	vc2.startMu.Unlock()
+	go vc2.runLoop(runCtx)
+
+	if err := vc2.Suspend(); err != nil {
+		t.Fatalf("vc2.Suspend: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	select {
+	case <-vc2.Done():
+		t.Fatalf("runLoop exited prematurely after Suspend: status=%v err=%v", vc2.Status(), vc2.Err())
+	default:
+	}
+	if vc2.Err() != nil || vc2.Status() == StatusClosed {
+		t.Fatalf("vc2 unexpectedly failed: status=%v err=%v", vc2.Status(), vc2.Err())
+	}
+
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer closeCancel()
+	if err := vc2.Close(closeCtx); err != nil {
+		t.Fatalf("vc2.Close: %v", err)
+	}
 }
