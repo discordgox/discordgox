@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/discordgox/discordgox/option"
 	"github.com/discordgox/discordgox/snowflake"
 	"github.com/discordgox/discordgox/voice"
 )
@@ -1510,5 +1511,188 @@ func BenchmarkDAVECoordinatorBufferEngine(b *testing.B) {
 			b.Fatal(derr)
 		}
 		decBuf = plain
+	}
+}
+
+type trackingDAVEEngine struct {
+	noopDAVEBufferEngine
+	mu       sync.Mutex
+	events   []string
+	reinitKP []byte
+}
+
+func (e *trackingDAVEEngine) record(ev string) {
+	e.mu.Lock()
+	e.events = append(e.events, ev)
+	e.mu.Unlock()
+}
+
+func (e *trackingDAVEEngine) Reinit(ver int, uid, cid snowflake.ID) ([]byte, error) {
+	e.record("reinit")
+	return append([]byte(nil), e.reinitKP...), nil
+}
+
+func (e *trackingDAVEEngine) AddUser(uid snowflake.ID) error {
+	e.record("add:" + uid.String())
+	return nil
+}
+
+func (e *trackingDAVEEngine) AssignSSRCToCodec(ssrc uint32, codec uint8) error {
+	e.record("ssrc")
+	return nil
+}
+
+func TestConnectionSuspendPausesReconnectUntilUpdateServer(t *testing.T) {
+	t.Parallel()
+
+	secretKey := make([]byte, 32)
+	_, _ = rand.Read(secretKey)
+	udpServer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer udpServer.Close()
+
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, rerr := udpServer.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			if n == voice.IPDiscoveryPacketSize && binary.BigEndian.Uint16(buf[0:2]) == 1 {
+				var resp [voice.IPDiscoveryPacketSize]byte
+				binary.BigEndian.PutUint16(resp[0:2], 2)
+				binary.BigEndian.PutUint16(resp[2:4], 70)
+				copy(resp[4:8], buf[4:8])
+				copy(resp[8:72], addr.IP.String())
+				binary.BigEndian.PutUint16(resp[72:74], uint16(addr.Port))
+				_, _ = udpServer.WriteToUDP(resp[:], addr)
+			}
+		}
+	}()
+
+	udpPort := udpServer.LocalAddr().(*net.UDPAddr).Port
+	var identCount atomic.Int32
+	eng := &trackingDAVEEngine{reinitKP: []byte{0xAA}}
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+
+		hello, _ := jsonv2.Marshal(map[string]any{"op": voice.OpHello, "d": map[string]any{"heartbeat_interval": 2000}})
+		_ = conn.Write(ctx, websocket.MessageText, hello)
+
+		for {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var pkt voice.VoicePacket
+			if err := jsonv2.Unmarshal(raw, &pkt); err != nil {
+				continue
+			}
+			switch pkt.Op {
+			case voice.OpIdentify:
+				n := identCount.Add(1)
+				ready, _ := jsonv2.Marshal(map[string]any{
+					"op": voice.OpReady,
+					"d": map[string]any{
+						"ssrc":  5555,
+						"ip":    "127.0.0.1",
+						"port":  udpPort,
+						"modes": []string{string(voice.EncryptionAEADAES256GCMRTPSize)},
+					},
+				})
+				_ = conn.Write(ctx, websocket.MessageText, ready)
+				_ = n
+			case voice.OpSelectProtocol:
+				sd, _ := jsonv2.Marshal(voice.VoicePacket{
+					Op: voice.OpSessionDescription,
+					Data: mustJSON(t, voice.SessionDescriptionData{
+						Mode:                voice.EncryptionAEADAES256GCMRTPSize,
+						SecretKey:           voice.SecretKey(secretKey),
+						DaveProtocolVersion: 1,
+					}),
+				})
+				_ = conn.Write(ctx, websocket.MessageText, sd)
+				// Also verify OpClientsConnect + OpSpeaking followed by mid-session OpDavePrepareEpoch(1)
+				// re-syncs users and SSRCs after Reinit.
+				cc, _ := jsonv2.Marshal(voice.VoicePacket{
+					Op:   voice.OpClientsConnect,
+					Data: mustJSON(t, voice.ClientsConnectData{UserIDs: []snowflake.ID{9001}}),
+				})
+				_ = conn.Write(ctx, websocket.MessageText, cc)
+				sp, _ := jsonv2.Marshal(voice.VoicePacket{
+					Op:   voice.OpSpeaking,
+					Data: mustJSON(t, voice.SpeakingData{UserID: option.Some(snowflake.ID(9001)), SSRC: 7777}),
+				})
+				_ = conn.Write(ctx, websocket.MessageText, sp)
+				ep, _ := jsonv2.Marshal(voice.VoicePacket{
+					Op:   voice.OpDavePrepareEpoch,
+					Data: mustJSON(t, voice.DavePrepareEpochData{Epoch: 1, ProtocolVersion: 1}),
+				})
+				_ = conn.Write(ctx, websocket.MessageText, ep)
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	vc := voice.NewConnection(voice.Config{
+		GuildID:    10,
+		ChannelID:  20,
+		UserID:     30,
+		SessionID:  "vsess",
+		Token:      "vtok",
+		Endpoint:   "ws" + strings.TrimPrefix(wsSrv.URL, "http"),
+		DAVEEngine: eng,
+	})
+	if err := vc.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = vc.Close(context.Background()) }()
+
+	// Wait briefly for mid-session PrepareEpoch(1) to trigger second reinit + resync.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		eng.mu.Lock()
+		evs := strings.Join(eng.events, ",")
+		eng.mu.Unlock()
+		if strings.Count(evs, "reinit") >= 2 && strings.Count(evs, "add:9001") >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	eng.mu.Lock()
+	evs := strings.Join(eng.events, ",")
+	eng.mu.Unlock()
+	if strings.Count(evs, "reinit") < 2 || strings.Count(evs, "add:9001") < 2 {
+		t.Fatalf("expected PrepareEpoch(1) reinit to re-sync users/SSRCs, events=%q", evs)
+	}
+
+	if err := vc.Suspend(); err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if identCount.Load() != 1 {
+		t.Fatalf("identCount = %d after Suspend, want 1 (must pause reconnects while endpoint is empty)", identCount.Load())
+	}
+
+	if err := vc.UpdateServer("ws"+strings.TrimPrefix(wsSrv.URL, "http"), "vtok2"); err != nil {
+		t.Fatalf("UpdateServer: %v", err)
+	}
+	for time.Now().Before(deadline) && identCount.Load() < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if identCount.Load() < 2 {
+		t.Fatalf("expected UpdateServer after Suspend to reconnect (identCount=%d)", identCount.Load())
 	}
 }

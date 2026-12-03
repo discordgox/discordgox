@@ -242,6 +242,21 @@ func (c *Connection) UpdateServer(endpoint, token string) error {
 	return nil
 }
 
+// Suspend clears the active voice server endpoint, tears down media, and pauses
+// reconnection attempts until UpdateServer provides a new endpoint.
+func (c *Connection) Suspend() error {
+	if c.closing.Load() {
+		return errors.New("voice: connection is closed")
+	}
+	c.cfgMu.Lock()
+	c.endpoint = ""
+	c.cfgMu.Unlock()
+
+	c.status.Store(uint32(StatusConnecting))
+	c.triggerFreshReconnect("voice server endpoint suspended")
+	return nil
+}
+
 // UpdateSession updates the channel ID and session ID after a VOICE_STATE_UPDATE
 // dispatch (for example when moved between voice channels). If sessionID changed,
 // a fresh Voice Identify is triggered.
@@ -497,6 +512,20 @@ func (c *Connection) runLoop(ctx context.Context) {
 			return
 		}
 
+		c.drainMigrate()
+		for c.Endpoint() == "" {
+			if ctx.Err() != nil || c.closing.Load() {
+				return
+			}
+			c.status.Store(uint32(StatusConnecting))
+			select {
+			case <-c.migrateCh:
+				attempt = 0
+			case <-ctx.Done():
+				return
+			}
+		}
+
 		res := c.runSession(ctx)
 		if res.fatalErr != nil && !c.forceFreshIdent.Load() {
 			c.setFatalErr(res.fatalErr)
@@ -687,6 +716,9 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 				return sessionResult{fatalErr: fmt.Errorf("voice: decode SessionDescription: %w", err), wasReady: wasReady}
 			}
 			if err := c.activateMedia(sessCtx, ws, desc, &wg); err != nil {
+				if c.forceFreshIdent.Load() || (sessCtx.Err() != nil && parentCtx.Err() == nil) {
+					return sessionResult{immediate: true, wasReady: wasReady}
+				}
 				return sessionResult{fatalErr: err, wasReady: wasReady}
 			}
 			wasReady = true
@@ -826,13 +858,21 @@ func (c *Connection) setupUDPAndSelectProtocol(ctx context.Context, ws *websocke
 
 	_ = udp.SetReadDeadline(time.Now().Add(c.cfg.HandshakeTimeout))
 	stopWatchDone := make(chan struct{})
+	var watchWG sync.WaitGroup
+	watchWG.Add(1)
 	go func() {
+		defer watchWG.Done()
 		select {
 		case <-ctx.Done():
 			_ = udp.SetReadDeadline(time.Now())
 		case <-stopWatchDone:
 		}
 	}()
+	stopWatch := sync.OnceFunc(func() {
+		close(stopWatchDone)
+		watchWG.Wait()
+	})
+	defer stopWatch()
 
 	buf := make([]byte, 128)
 	var localIP string
@@ -840,7 +880,7 @@ func (c *Connection) setupUDPAndSelectProtocol(ctx context.Context, ws *websocke
 	for {
 		n, err := udp.Read(buf)
 		if err != nil {
-			close(stopWatchDone)
+			stopWatch()
 			_ = udp.Close()
 			return err
 		}
@@ -853,7 +893,7 @@ func (c *Connection) setupUDPAndSelectProtocol(ctx context.Context, ws *websocke
 			break
 		}
 	}
-	close(stopWatchDone)
+	stopWatch()
 	_ = udp.SetReadDeadline(time.Time{})
 
 	mode, err := c.chooseEncryptionMode(ready.Modes)
@@ -901,6 +941,13 @@ func (c *Connection) activateMedia(ctx context.Context, ws *websocket.Conn, desc
 	}
 
 	c.mediaMu.Lock()
+	if ctx.Err() != nil || c.udpConn == nil || c.closing.Load() {
+		c.mediaMu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("voice: media transport closed before activation")
+	}
 	prevDave := c.dave
 	localSSRC := c.ssrc
 	c.mediaMu.Unlock()
@@ -921,31 +968,7 @@ func (c *Connection) activateMedia(ctx context.Context, ws *websocket.Conn, desc
 		if err != nil {
 			return fmt.Errorf("voice: init DAVE session: %w", err)
 		}
-		c.stateMu.RLock()
-		users := make([]snowflake.ID, 0, len(c.connectedUsers))
-		for uid := range c.connectedUsers {
-			users = append(users, uid)
-		}
-		ssrcs := make([]uint32, 0, len(c.ssrcToUser))
-		for ssrc := range c.ssrcToUser {
-			ssrcs = append(ssrcs, ssrc)
-		}
-		c.stateMu.RUnlock()
-		for _, uid := range users {
-			if aerr := dave.AddUser(uid); aerr != nil {
-				c.logger.Warn("DAVE add connected user failed", "user_id", uid, "err", aerr)
-			}
-		}
-		if localSSRC != 0 {
-			if aerr := dave.AssignSSRCToCodec(localSSRC, DAVECodecOpus); aerr != nil {
-				c.logger.Warn("DAVE assign local SSRC codec failed", "ssrc", localSSRC, "err", aerr)
-			}
-		}
-		for _, ssrc := range ssrcs {
-			if aerr := dave.AssignSSRCToCodec(ssrc, DAVECodecOpus); aerr != nil {
-				c.logger.Warn("DAVE assign remote SSRC codec failed", "ssrc", ssrc, "err", aerr)
-			}
-		}
+		c.syncDAVEState(dave, localSSRC)
 		if len(kp) > 0 {
 			_ = c.writeBinary(ctx, ws, OpDaveMLSKeyPackage, kp)
 		}
@@ -954,6 +977,16 @@ func (c *Connection) activateMedia(ctx context.Context, ws *websocket.Conn, desc
 	seq, ts := randomRTPSeed()
 
 	c.mediaMu.Lock()
+	if ctx.Err() != nil || c.udpConn == nil || c.closing.Load() {
+		c.mediaMu.Unlock()
+		if dave != nil {
+			_ = dave.Reset()
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("voice: media transport closed before activation")
+	}
 	udp := c.udpConn
 	c.mode = desc.Mode
 	c.cipher = pCipher
@@ -1037,7 +1070,46 @@ func (c *Connection) handleBinary(ctx context.Context, ws *websocket.Conn, op Vo
 	}
 }
 
+func (c *Connection) syncDAVEState(dave *DAVECoordinator, localSSRC uint32) {
+	if dave == nil {
+		return
+	}
+	c.stateMu.RLock()
+	users := make([]snowflake.ID, 0, len(c.connectedUsers))
+	for uid := range c.connectedUsers {
+		users = append(users, uid)
+	}
+	ssrcs := make([]uint32, 0, len(c.ssrcToUser))
+	for ssrc := range c.ssrcToUser {
+		ssrcs = append(ssrcs, ssrc)
+	}
+	c.stateMu.RUnlock()
+
+	for _, uid := range users {
+		if aerr := dave.AddUser(uid); aerr != nil {
+			c.logger.Warn("DAVE add connected user failed", "user_id", uid, "err", aerr)
+		}
+	}
+	if localSSRC != 0 {
+		if aerr := dave.AssignSSRCToCodec(localSSRC, DAVECodecOpus); aerr != nil {
+			c.logger.Warn("DAVE assign local SSRC codec failed", "ssrc", localSSRC, "err", aerr)
+		}
+	}
+	for _, ssrc := range ssrcs {
+		if aerr := dave.AssignSSRCToCodec(ssrc, DAVECodecOpus); aerr != nil {
+			c.logger.Warn("DAVE assign remote SSRC codec failed", "ssrc", ssrc, "err", aerr)
+		}
+	}
+}
+
 func (c *Connection) dispatchDAVEOutbound(ctx context.Context, ws *websocket.Conn, out DAVEOutbound) {
+	if out.InvalidTransition != nil || len(out.KeyPackage) > 0 {
+		c.mediaMu.Lock()
+		dave := c.dave
+		localSSRC := c.ssrc
+		c.mediaMu.Unlock()
+		c.syncDAVEState(dave, localSSRC)
+	}
 	if out.TransitionReady != nil {
 		_ = c.writeJSON(ctx, ws, OpDaveTransitionReady, DaveTransitionReadyData{
 			TransitionID: *out.TransitionReady,
@@ -1087,13 +1159,19 @@ func (c *Connection) udpReadLoop(ctx context.Context, ws *websocket.Conn, udp ne
 	_ = udp.SetReadDeadline(time.Time{})
 
 	stopWatchDone := make(chan struct{})
-	defer close(stopWatchDone)
+	var watchWG sync.WaitGroup
+	watchWG.Add(1)
 	go func() {
+		defer watchWG.Done()
 		select {
 		case <-ctx.Done():
 			_ = udp.SetReadDeadline(time.Now())
 		case <-stopWatchDone:
 		}
+	}()
+	defer func() {
+		close(stopWatchDone)
+		watchWG.Wait()
 	}()
 
 	buf := make([]byte, 4096)
