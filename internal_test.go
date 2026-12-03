@@ -1124,6 +1124,27 @@ func TestPhase2ExtHardeningAndHooks(t *testing.T) {
 		t.Fatalf("thread should inherit parent SendMessages deny, got %v", perms)
 	}
 
+	// Thread with SendMessages denied but SendMessagesInThreads allowed keeps EmbedLinks/AttachFiles.
+	_ = c.State.Guilds.Set(ctx, guildID, types.GuildData{
+		ID: guildID,
+		Roles: []types.RoleData{
+			{
+				ID: guildID,
+				Permissions: bitfield.PermissionViewChannel |
+					bitfield.PermissionSendMessagesInThreads |
+					bitfield.PermissionEmbedLinks |
+					bitfield.PermissionAttachFiles,
+			},
+		},
+	})
+	threadPerms, err := thread.PermissionsForMember(ctx, member)
+	if err != nil {
+		t.Fatalf("PermissionsForMember(thread with SendMessagesInThreads): %v", err)
+	}
+	if !threadPerms.HasRaw(bitfield.PermissionEmbedLinks | bitfield.PermissionAttachFiles) {
+		t.Fatalf("thread should preserve EmbedLinks and AttachFiles when SendMessagesInThreads is allowed, got %v", threadPerms.Names())
+	}
+
 	// 4. Client.Start returns cleanly when Close() is called externally.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)

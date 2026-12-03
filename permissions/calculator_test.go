@@ -145,3 +145,63 @@ func TestBasePermissionsAtAppliesTimeout(t *testing.T) {
 		t.Fatalf("owner must keep all permissions, got %v", got)
 	}
 }
+
+func TestComputeThreadPermissions(t *testing.T) {
+	const (
+		guildID = snowflake.ID(1)
+		ownerID = snowflake.ID(999)
+		userID  = snowflake.ID(42)
+	)
+	now := time.Now()
+	roles := []RoleInput{
+		{
+			ID: guildID,
+			Permissions: bitfield.PermissionViewChannel |
+				bitfield.PermissionSendMessages |
+				bitfield.PermissionSendMessagesInThreads |
+				bitfield.PermissionReadMessageHistory |
+				bitfield.PermissionEmbedLinks |
+				bitfield.PermissionAttachFiles |
+				bitfield.PermissionMentionEveryone |
+				bitfield.PermissionSendTTSMessages,
+		},
+	}
+
+	// Denying SendMessages while allowing SendMessagesInThreads preserves send-dependent permissions.
+	canSendInThread := ComputeThreadPermissions(guildID, ownerID, roles, MemberInput{UserID: userID}, []OverwriteInput{
+		{ID: guildID, Type: OverwriteTypeRole, Deny: bitfield.PermissionSendMessages},
+	}, now)
+	sendDependent := bitfield.PermissionEmbedLinks |
+		bitfield.PermissionAttachFiles |
+		bitfield.PermissionMentionEveryone |
+		bitfield.PermissionSendTTSMessages
+	if !canSendInThread.HasRaw(sendDependent) {
+		t.Fatalf("thread with SendMessagesInThreads stripped send-dependent perms: %v", canSendInThread.Names())
+	}
+
+	// Denying SendMessagesInThreads strips send-dependent permissions in threads even if SendMessages is set.
+	cannotSendInThread := ComputeThreadPermissions(guildID, ownerID, roles, MemberInput{UserID: userID}, []OverwriteInput{
+		{ID: guildID, Type: OverwriteTypeRole, Deny: bitfield.PermissionSendMessagesInThreads},
+	}, now)
+	if cannotSendInThread&(sendDependent) != 0 {
+		t.Fatalf("thread without SendMessagesInThreads kept send-dependent perms: %v", cannotSendInThread.Names())
+	}
+
+	// Denying ViewChannel still clears everything.
+	noView := ComputeThreadPermissions(guildID, ownerID, roles, MemberInput{UserID: userID}, []OverwriteInput{
+		{ID: guildID, Type: OverwriteTypeRole, Deny: bitfield.PermissionViewChannel},
+	}, now)
+	if noView != 0 {
+		t.Fatalf("expected 0 when ViewChannel denied in thread, got %v", noView.Names())
+	}
+
+	// Active timeout still masks thread permissions.
+	until := now.Add(time.Minute)
+	timedOut := ComputeThreadPermissions(guildID, ownerID, roles, MemberInput{
+		UserID:                     userID,
+		CommunicationDisabledUntil: &until,
+	}, nil, now)
+	if timedOut != (bitfield.PermissionViewChannel | bitfield.PermissionReadMessageHistory) {
+		t.Fatalf("timed out thread permissions = %v", timedOut.Names())
+	}
+}
