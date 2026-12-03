@@ -4,6 +4,7 @@ import (
 	"context"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"github.com/discordgox/discordgox/metrics"
 	"github.com/discordgox/discordgox/option"
 	"github.com/discordgox/discordgox/snowflake"
 	"github.com/discordgox/discordgox/types"
@@ -473,15 +474,16 @@ func TestRateLimiterShared429DoesNotMutateLocalBucket(t *testing.T) {
 	h1.Set("X-RateLimit-Reset-After", "2")
 	lease1.Release(h1, http.StatusOK, 0, false)
 
-	lease2, err := rl.Acquire(context.Background(), route, "default", "https://discord.com/api/v10/channels/12345/messages")
-	if err != nil {
-		t.Fatalf("Acquire 2: %v", err)
-	}
-	b := lease2.bucket
+	b := rl.getOrCreateBucket("bucket-shared-test", route.MajorParam)
 	b.mu.Lock()
 	origRemaining := b.remaining
 	origResetAt := b.resetAt
 	b.mu.Unlock()
+
+	lease2, err := rl.Acquire(context.Background(), route, "default", "https://discord.com/api/v10/channels/12345/messages")
+	if err != nil {
+		t.Fatalf("Acquire 2: %v", err)
+	}
 
 	hShared := make(http.Header)
 	hShared.Set("X-RateLimit-Bucket", "bucket-shared-test")
@@ -637,5 +639,101 @@ func TestPaginateMessagesAfterYieldsAscendingOrder(t *testing.T) {
 	want := []snowflake.ID{20, 30, 40, 50}
 	if !slices.Equal(gotIDs, want) {
 		t.Fatalf("PaginateMessages(After) yielded %v, want ascending %v", gotIDs, want)
+	}
+}
+
+func TestRateLimiterShared429RestoresOptimisticRemaining(t *testing.T) {
+	rl := NewRateLimiter(0, 50)
+	route := ParseRoute(http.MethodPost, "/channels/100/messages")
+
+	l1, err := rl.Acquire(t.Context(), route, "default", "https://discord.com/api/v10/channels/100/messages")
+	if err != nil {
+		t.Fatalf("initial Acquire: %v", err)
+	}
+	initHdr := make(http.Header)
+	initHdr.Set("X-RateLimit-Bucket", "shared-bucket")
+	initHdr.Set("X-RateLimit-Limit", "5")
+	initHdr.Set("X-RateLimit-Remaining", "2")
+	initHdr.Set("X-RateLimit-Reset-After", "5")
+	l1.Release(initHdr, http.StatusOK, 0, false)
+
+	sharedHdr := make(http.Header)
+	sharedHdr.Set("X-RateLimit-Scope", "shared")
+	for i := range 3 {
+		lease, err := rl.Acquire(t.Context(), route, "default", "https://discord.com/api/v10/channels/100/messages")
+		if err != nil {
+			t.Fatalf("shared attempt %d Acquire: %v", i, err)
+		}
+		lease.Release(sharedHdr, http.StatusTooManyRequests, 5*time.Millisecond, false)
+	}
+
+	// Because each 429 had X-RateLimit-Scope: shared, remaining (2) must not be drained to 0.
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	next, err := rl.Acquire(ctx, route, "default", "https://discord.com/api/v10/channels/100/messages")
+	if err != nil {
+		t.Fatalf("post-shared-429 Acquire blocked/failed: %v", err)
+	}
+	next.bucket.mu.Lock()
+	rem := next.bucket.remaining
+	next.bucket.mu.Unlock()
+	next.Release(nil, 0, 0, false)
+	if rem != 1 {
+		t.Fatalf("remaining after Acquire = %d, want 1 (was 2 before Acquire)", rem)
+	}
+}
+
+func TestClientDoXRateLimitScopeGlobalFlag(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if attempts.Add(1) == 1 {
+			w.Header().Set("X-RateLimit-Scope", "global")
+			w.Header().Set("Retry-After", "0.01")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"message":"You are being rate limited.","retry_after":0.01,"global":false}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"1","username":"ok"}`))
+	}))
+	defer srv.Close()
+
+	var (
+		mu         sync.Mutex
+		gotInfo    []RateLimitInfo
+		metricGlob []bool
+	)
+	rec := &metrics.Funcs{
+		RESTRateLimit: func(_ string, isGlobal bool, _ time.Duration) {
+			mu.Lock()
+			metricGlob = append(metricGlob, isGlobal)
+			mu.Unlock()
+		},
+	}
+	c := New("tok",
+		WithBaseURL(srv.URL+"/api"),
+		WithRateLimitOffset(0),
+		WithRejectOnRateLimit(true),
+		WithMetrics(rec),
+		WithOnRateLimit(func(info RateLimitInfo) {
+			mu.Lock()
+			gotInfo = append(gotInfo, info)
+			mu.Unlock()
+		}),
+	)
+
+	_, err := c.GetCurrentUser(t.Context())
+	var rlErr *RateLimitError
+	if !errors.As(err, &rlErr) || !rlErr.Info.Global || rlErr.Info.Scope != "global" {
+		t.Fatalf("GetCurrentUser err = %v, want *RateLimitError with Global=true Scope=global", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotInfo) != 1 || !gotInfo[0].Global || gotInfo[0].Scope != "global" {
+		t.Fatalf("OnRateLimit info = %+v, want Global=true Scope=global", gotInfo)
+	}
+	if len(metricGlob) != 1 || !metricGlob[0] {
+		t.Fatalf("Metrics.OnRESTRateLimit global flags = %v, want [true]", metricGlob)
 	}
 }

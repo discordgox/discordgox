@@ -114,6 +114,7 @@ type Lease struct {
 	authPartition string
 	hashKey       string
 	released      bool
+	decremented   bool
 }
 
 // Acquire waits (cancellably via ctx) until both the route's sequential bucket
@@ -201,9 +202,11 @@ func (r *RateLimiter) Acquire(ctx context.Context, route Route, authPartition, f
 			return nil, err
 		}
 
+		var decremented bool
 		b.mu.Lock()
 		if b.remaining > 0 {
 			b.remaining--
+			decremented = true
 		}
 		b.mu.Unlock()
 
@@ -214,6 +217,7 @@ func (r *RateLimiter) Acquire(ctx context.Context, route Route, authPartition, f
 			route:         route,
 			authPartition: authPartition,
 			hashKey:       hashKey,
+			decremented:   decremented,
 		}, nil
 	}
 }
@@ -266,6 +270,14 @@ func (l *Lease) Release(headers http.Header, statusCode int, retryAfterBody time
 	}
 
 	if statusCode == http.StatusTooManyRequests && scope == "shared" {
+		if l.decremented && l.bucket != nil {
+			l.bucket.mu.Lock()
+			l.bucket.remaining++
+			if l.bucket.limit > 0 && l.bucket.remaining > l.bucket.limit {
+				l.bucket.remaining = l.bucket.limit
+			}
+			l.bucket.mu.Unlock()
+		}
 		return
 	}
 
