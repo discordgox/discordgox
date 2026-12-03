@@ -378,6 +378,10 @@ func (s *Shard) Send(ctx context.Context, op types.GatewayOpcode, data any) erro
 		if err := s.waitSendBudget(ctx); err != nil {
 			return err
 		}
+		conn = s.currentConn()
+		if conn == nil {
+			return errors.New("gateway: shard is not connected")
+		}
 	}
 
 	return s.writePayload(ctx, conn, op, data)

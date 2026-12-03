@@ -1451,3 +1451,109 @@ func TestShardHandlerQueueDrainsOnReconnectAndCloseResumable(t *testing.T) {
 		t.Fatalf("persisted session = %+v (%v), want Sequence 5", persisted, err)
 	}
 }
+
+func TestShardSendReReadsConnAfterBudgetWait(t *testing.T) {
+	t.Parallel()
+
+	oldSrvRecv := make(chan string, 1)
+	newSrvRecv := make(chan string, 1)
+
+	makeWSPair := func(recv chan<- string) (*httptest.Server, *websocket.Conn) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for {
+				_, msg, err := c.Read(r.Context())
+				if err != nil {
+					return
+				}
+				select {
+				case recv <- string(msg):
+				default:
+				}
+			}
+		}))
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+		c, _, err := websocket.Dial(context.Background(), wsURL, nil)
+		if err != nil {
+			srv.Close()
+			t.Fatalf("websocket.Dial: %v", err)
+		}
+		return srv, c
+	}
+
+	oldSrv, oldConn := makeWSPair(oldSrvRecv)
+	defer oldSrv.Close()
+	defer oldConn.CloseNow()
+
+	newSrv, newConn := makeWSPair(newSrvRecv)
+	defer newSrv.Close()
+	defer newConn.CloseNow()
+
+	var clockMu sync.Mutex
+	fakeNow := time.Unix(0, 0)
+	sh := NewShard(ShardConfig{Token: "tok", GatewayURL: "ws://127.0.0.1:1"})
+	sh.nowFunc = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fakeNow
+	}
+
+	for range maxShardSendsPerMinute {
+		if err := sh.waitSendBudget(context.Background()); err != nil {
+			t.Fatalf("warmup waitSendBudget: %v", err)
+		}
+	}
+
+	sh.setConn(oldConn)
+	sh.sleepBudget = func(_ context.Context, _ time.Duration) error {
+		// Simulate reconnect completing during send-budget backoff.
+		sh.clearConn(oldConn, CloseCodeResuming, "reconnect")
+		sh.setConn(newConn)
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(2 * time.Minute)
+		clockMu.Unlock()
+		return nil
+	}
+
+	if err := sh.Send(context.Background(), types.GatewayOpPresenceUpdate, map[string]string{"status": "idle"}); err != nil {
+		t.Fatalf("Send after reconnect = %v, want nil", err)
+	}
+
+	select {
+	case msg := <-newSrvRecv:
+		if !strings.Contains(msg, "idle") {
+			t.Fatalf("newConn received %q, want idle payload", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Send to transmit on newConn")
+	}
+	select {
+	case msg := <-oldSrvRecv:
+		t.Fatalf("oldConn unexpectedly received %q", msg)
+	default:
+	}
+
+	// Clearing conn to nil during budget wait must fail cleanly with not-connected.
+	sh.sleepBudget = func(_ context.Context, _ time.Duration) error {
+		sh.clearConn(newConn, CloseCodeResuming, "dropped")
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(2 * time.Minute)
+		clockMu.Unlock()
+		return nil
+	}
+	clockMu.Lock()
+	// Exhaust budget again at current fakeNow.
+	clockMu.Unlock()
+	for range maxShardSendsPerMinute - 1 {
+		if err := sh.waitSendBudget(context.Background()); err != nil {
+			t.Fatalf("refill waitSendBudget: %v", err)
+		}
+	}
+	if err := sh.Send(context.Background(), types.GatewayOpPresenceUpdate, map[string]string{"status": "dnd"}); err == nil || !strings.Contains(err.Error(), "not connected") {
+		t.Fatalf("Send with cleared conn = %v, want not connected error", err)
+	}
+}
