@@ -130,7 +130,8 @@ type Connection struct {
 	wsMu sync.RWMutex
 	ws   *websocket.Conn
 
-	writeMu sync.Mutex
+	writeMu      sync.Mutex
+	writeTimeout time.Duration
 
 	hbMu     sync.Mutex
 	hbSentAt time.Time
@@ -1266,10 +1267,17 @@ func (c *Connection) heartbeatLoop(ctx context.Context, ws *websocket.Conn, inte
 		c.hbMu.Lock()
 		c.hbSentAt = now
 		c.hbMu.Unlock()
-		return c.writeJSON(ctx, ws, OpHeartbeat, HeartbeatData{
+		if err := c.writeJSON(ctx, ws, OpHeartbeat, HeartbeatData{
 			T:      now.UnixMilli(),
 			SeqAck: c.seq.Load(),
-		})
+		}); err != nil {
+			if ctx.Err() == nil {
+				c.logger.Warn("voice heartbeat send failed, closing for reconnect", "guild_id", c.cfg.GuildID, "err", err)
+				_ = ws.Close(websocket.StatusGoingAway, "voice heartbeat write failed")
+			}
+			return err
+		}
+		return nil
 	}
 
 	if err := sendHB(); err != nil {
@@ -1290,6 +1298,13 @@ func (c *Connection) heartbeatLoop(ctx context.Context, ws *websocket.Conn, inte
 	}
 }
 
+func (c *Connection) effectiveWriteTimeout() time.Duration {
+	if c != nil && c.writeTimeout > 0 {
+		return c.writeTimeout
+	}
+	return 10 * time.Second
+}
+
 func (c *Connection) writeJSON(ctx context.Context, ws *websocket.Conn, op VoiceOpcode, d any) error {
 	var rawData jsontext.Value
 	if d != nil {
@@ -1305,7 +1320,7 @@ func (c *Connection) writeJSON(ctx context.Context, ws *websocket.Conn, op Voice
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	wctx, cancel := context.WithTimeout(ctx, c.effectiveWriteTimeout())
 	defer cancel()
 	return ws.Write(wctx, websocket.MessageText, frame)
 }
@@ -1314,7 +1329,7 @@ func (c *Connection) writeBinary(ctx context.Context, ws *websocket.Conn, op Voi
 	frame := BuildClientBinaryFrame(op, payload)
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	wctx, cancel := context.WithTimeout(ctx, c.effectiveWriteTimeout())
 	defer cancel()
 	return ws.Write(wctx, websocket.MessageBinary, frame)
 }

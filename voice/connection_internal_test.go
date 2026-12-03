@@ -5,10 +5,15 @@ import (
 	"crypto/rand"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/discordgox/discordgox/snowflake"
 )
 
@@ -159,5 +164,166 @@ func TestRunSessionEmptyEndpointReturnsImmediateNotFatal(t *testing.T) {
 	defer closeCancel()
 	if err := vc2.Close(closeCtx); err != nil {
 		t.Fatalf("vc2.Close: %v", err)
+	}
+}
+
+type stallingConn struct {
+	net.Conn
+	blockWrites *atomic.Bool
+
+	mu            sync.Mutex
+	writeDeadline time.Time
+	deadlineCh    chan struct{}
+	closeCh       chan struct{}
+	closeOnce     sync.Once
+}
+
+func newStallingConn(conn net.Conn, blockWrites *atomic.Bool) *stallingConn {
+	return &stallingConn{
+		Conn:        conn,
+		blockWrites: blockWrites,
+		deadlineCh:  make(chan struct{}),
+		closeCh:     make(chan struct{}),
+	}
+}
+
+func (c *stallingConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.writeDeadline = t
+	close(c.deadlineCh)
+	c.deadlineCh = make(chan struct{})
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *stallingConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.writeDeadline = t
+	close(c.deadlineCh)
+	c.deadlineCh = make(chan struct{})
+	c.mu.Unlock()
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *stallingConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closeCh) })
+	return c.Conn.Close()
+}
+
+func (c *stallingConn) Write(b []byte) (int, error) {
+	if !c.blockWrites.Load() {
+		return c.Conn.Write(b)
+	}
+	for {
+		c.mu.Lock()
+		dl := c.writeDeadline
+		ch := c.deadlineCh
+		c.mu.Unlock()
+
+		var timer *time.Timer
+		var timerC <-chan time.Time
+		if !dl.IsZero() {
+			wait := time.Until(dl)
+			if wait <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			timer = time.NewTimer(wait)
+			timerC = timer.C
+		}
+
+		select {
+		case <-c.closeCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, net.ErrClosed
+		case <-ch:
+			if timer != nil {
+				timer.Stop()
+			}
+		case <-timerC:
+			return 0, os.ErrDeadlineExceeded
+		}
+	}
+}
+
+func TestHeartbeatLoopClosesWSOnWriteFailure(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		for {
+			if _, _, err := ws.Read(r.Context()); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	var blockWrites atomic.Bool
+	dialer := &net.Dialer{}
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				raw, err := dialer.DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return newStallingConn(raw, &blockWrites), nil
+			},
+		},
+	}
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer dialCancel()
+	ws, _, err := websocket.Dial(dialCtx, "ws"+srv.URL[4:], &websocket.DialOptions{HTTPClient: httpClient})
+	if err != nil {
+		t.Fatalf("dial test ws: %v", err)
+	}
+	defer ws.CloseNow()
+
+	vc := NewConnection(Config{
+		GuildID:   1,
+		ChannelID: 2,
+		UserID:    3,
+		SessionID: "s",
+		Endpoint:  srv.URL,
+		Token:     "t",
+	})
+	vc.writeTimeout = 40 * time.Millisecond
+
+	sessCtx, sessCancel := context.WithCancel(context.Background())
+	defer sessCancel()
+
+	readErrCh := make(chan error, 1)
+	go func() {
+		_, _, rerr := ws.Read(sessCtx)
+		readErrCh <- rerr
+	}()
+
+	blockWrites.Store(true)
+	hbDone := make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		vc.heartbeatLoop(sessCtx, ws, 20*time.Millisecond)
+	}()
+
+	select {
+	case <-hbDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeatLoop did not exit after write failure")
+	}
+
+	select {
+	case rerr := <-readErrCh:
+		if rerr == nil {
+			t.Fatal("expected ws.Read to fail after heartbeat write failure, got nil")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ws.Read stayed blocked after heartbeat write failure")
 	}
 }
