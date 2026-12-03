@@ -22,7 +22,7 @@ import (
 )
 
 // Version is the semantic version of the discordgox module.
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 // DefaultUserAgent is the User-Agent header sent on REST requests unless overridden by WithUserAgent.
 const DefaultUserAgent = "DiscordBot (https://github.com/discordgox/discordgox, " + Version + ")"

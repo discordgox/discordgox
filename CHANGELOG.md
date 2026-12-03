@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- Zero-dependency `oauth2` package (`CGO_ENABLED=0`) supporting Discord API v10 Authorization Code + PKCE (`S256`), CSRF state helpers, token exchange/refresh/revocation, Client Credentials, Webhook & Bot install URL builders, and typed User/Guild/Connection endpoints (`_examples/oauth2/` included).
+- `discord.WithGatewayHandlerQueueSize` `ClientOption` to configure `gateway.ManagerConfig.HandlerQueueSize`.
+- `permissions.ComputeThreadPermissions` evaluating `PermissionSendMessagesInThreads` for implicit send-dependent permission stripping in threads (used automatically by `Channel.PermissionsForMember`).
+- `types.InteractionData.Entitlements` and `types.InteractionData.AttachmentSizeLimit` with `omitzero` tags, plus nil-safe `RoleTags` null-presence helpers (`IsPremiumSubscriber`, `IsAvailableForPurchase`, `IsGuildConnections`).
+- `voice.Connection.Suspend` for clean suspension when Discord emits `endpoint: null` during voice server reallocation.
+
+### Changed
+
+- Changed `types.ActivityParty.Size` from `[2]int` to `[]int` (`json:"size,omitzero"`) so `encoding/json/v2` cleanly decodes `[]`, `[1]`, and `[1, 4]` Rich Presence arrays, with deep slice cloning in `cache.ClonePresence`.
+- Delegated `builders.RoleBuilder.SetHexColor` to `formatters.ParseHexColor`, rejecting signed hex strings while supporting `#`, `0x`, and bare 6-digit hex formats.
+- Bumped `rest.Version` (and `discord.Version` / `DefaultUserAgent`) to `0.3.0`.
+
+### Fixed
+
+- **Router:** Prevented `time.Since` `math.MinInt64` overflow bypass on far-future `X-Signature-Timestamp` headers, trimmed signatures once in `VerifyRequest`, and replaced duplicate dynamic patterns in place in `Matcher.Add`.
+- **Gateway:** Deferred `markReady()` until after `Handler` executes `READY`/`RESUMED` when `HandlerQueueSize > 0`, drained queued dispatches before flushing session state on reconnect, and re-read `Shard.Send` connection after `waitSendBudget`.
+- **Voice:** Fixed same-guild voice channel moves, `ChannelID` filtering, `JoinVoice`/`LeaveVoice`/`Close` races, `endpoint: null` handling, `activateMedia` cancellation guards, UDP watcher shutdown waits, and DAVE `Reinit` sync.
+- **Collectors:** Checked `ctx.Err()` before calling `subscribe` in `collectors.New` and unblocked `pumpEvents` when parent `ctx` is canceled.
+- **Bitfield & Permissions:** Handled unknown/future permission bits in `Permissions.Missing` and `Permissions.Names` (closing `RequirePermissionsMiddleware` bypasses) and preserved send-dependent permissions in threads with `SendMessagesInThreads`.
+- **Events:** Pruned fired `Once` handlers from snapshots immediately after emission and acquired `eventSem` before claiming `Once` under `OrderedOverflowDrop`.
+- **REST:** Restored optimistic `b.remaining` on `429` with `X-RateLimit-Scope: shared`, aligned `X-RateLimit-Scope: global` detection in `Client.Do`, and reversed `PaginateGuildBans` pages in `Before` mode.
+- **Cache & Structures:** Fixed `GUILD_DELETE` message sweep when `Channels` uses `NoopStore`, extended `GUILD_CREATE` reconnect reconciliation to channels/threads/voice states/stage instances/scheduled events/soundboard sounds, eliminated double miss metrics and `Set`/`Delete` ghost keys in `scopeIndexedStore`, normalized guilds in `FetchWithCounts`/`Guild.Edit`, and propagated `ctx` via `CacheCtx`.
+- **Builders & Interactions:** Cloned `MessageReference` in `MessageBuilder.Build`, stopped mutating `MessageBuilder` flags on ephemeral `BuildInteractionReply`/`FollowUpBuilder`, enforced combined 6000-rune embed limit and legacy `ActionRow` rule, enforced implicit `max_values = 1` in `SelectMenuBuilder`/`FileUploadBuilder`, and restricted `LabelBuilder` children to modal input components.
+- **Docs & CI:** Updated non-compiling `docs/` API snippets and `SECURITY.md` (`v0.2.x` / `main`), and deflaked `TestManagerMultiShardAndRouting` and `TestRouterGatewayCommandsComponentsModalsAndAwaitCoexistence`.
+
 ## [0.2.0] - 2026-12-01
 
 ### Breaking
