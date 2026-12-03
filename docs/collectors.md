@@ -64,17 +64,17 @@ Use `collectors.New` or `collectors.Await` with `discord.On` for any custom even
 ```go
 modalSubmits, err := collectors.Await(
 	ctx,
-	collectors.Options[*discord.InteractionCreateEvent]{
+	collectors.Options[*discord.Interaction]{
 		Max:     1,
 		Timeout: 60 * time.Second,
-		Filter: func(ev *discord.InteractionCreateEvent) bool {
-			return ev.Interaction.Type() == types.InteractionTypeModalSubmit &&
-				ev.Interaction.CustomID() == "ticket:form"
+		Filter: func(inter *discord.Interaction) bool {
+			return inter.Type() == types.InteractionTypeModalSubmit &&
+				inter.CustomID() == "ticket:form"
 		},
 	},
-	func(push func(*discord.InteractionCreateEvent) bool) func() {
-		return discord.On(client, func(ev *discord.InteractionCreateEvent) {
-			push(ev)
+	func(push func(*discord.Interaction) bool) func() {
+		return discord.On(client, func(inter *discord.Interaction) {
+			push(inter)
 		})
 	},
 )

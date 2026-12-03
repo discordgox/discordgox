@@ -12,7 +12,7 @@ unsub := discord.On(client, func(ev *discord.MessageCreateEvent) {
 		return
 	}
 	if ev.Message.Content() == "!ping" {
-		_, _ = ev.Message.ReplyContent(ev.Ctx, "pong")
+		_, _ = ev.Message.ReplyContent(context.Background(), "pong")
 	}
 })
 defer unsub()
@@ -34,13 +34,13 @@ Mutation and deletion events capture the previous cached state synchronously bef
 
 | Event | Before Snapshot | After State |
 | :--- | :--- | :--- |
-| `*GuildUpdateEvent` | `ev.Before *Guild` | `ev.Guild *Guild` |
-| `*ChannelUpdateEvent` | `ev.Before *Channel` | `ev.Channel *Channel` |
-| `*GuildMemberUpdateEvent` | `ev.Before *Member` | `ev.After *Member` |
+| `*GuildUpdateEvent` | `ev.Before *Guild` | `ev.After *Guild` |
+| `*ChannelUpdateEvent` | `ev.Before *Channel` | `ev.After *Channel` |
+| `*MemberUpdateEvent` | `ev.Before *Member` | `ev.After *Member` |
 | `*MessageUpdateEvent` | `ev.Before *Message` | `ev.After *Message` |
-| `*GuildRoleUpdateEvent` | `ev.Before *types.RoleData` | `ev.Role types.RoleData` |
+| `*RoleUpdateEvent` | `ev.Before *types.RoleData` | `ev.After types.RoleData` |
 | `*VoiceStateUpdateEvent` | `ev.Before *types.VoiceStateData` | `ev.After types.VoiceStateData` |
-| `*PresenceUpdateEvent` | `ev.Before *types.PresenceUpdateData` | `ev.Presence types.PresenceUpdateData` |
+| `*PresenceUpdateEvent` | `ev.Before *types.PresenceUpdateData` | `ev.After types.PresenceUpdateData` |
 
 `ev.Before` is `nil` if the entity was not in `Client.State` when the event arrived.
 
@@ -83,7 +83,7 @@ client, err := discord.New(
 )
 
 // Live update across all shards:
-_ = client.SetActivity(ctx, types.PresenceStatusIdle, builders.NewPlayingActivity("Go 1.27"))
+_ = client.SetActivity(ctx, types.PresenceStatusIdle, builders.NewPlayingActivity("Go 1.27").Build())
 ```
 
 ## Member Chunking (Opcode 8)

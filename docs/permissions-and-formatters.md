@@ -47,12 +47,12 @@ For stateless calculation outside `Client`, call `permissions.ComputeBasePermiss
 ```go
 userTag := formatters.UserMention(userID)           // <@123>
 roleTag := formatters.RoleMention(roleID)           // <@&456>
-chanTag := formatters.ChannelMention(channelID)     // <#789>
-ts := formatters.TimestampRelativeTime(time.Now())  // <t:...:R>
-color, err := formatters.ParseHexColor("#5865F2")   // 5793266 (0x5865F2)
+chanTag := formatters.ChannelMention(channelID)                   // <#789>
+ts := formatters.Timestamp(time.Now(), formatters.TimestampRelative) // <t:...:R>
+color, err := formatters.ParseHexColor("#5865F2")                 // 5793266 (0x5865F2)
 ```
 
-Also available: `SlashCommandMention`, `EmojiMention`, `AnimatedEmojiMention`, `TimestampUnix`, `Timestamp`, `FormatStyleTime`, and `Color*` constants (`ColorBlurple`, `ColorGreen`, `ColorRed`, etc.).
+Also available: `SlashCommandMention`, `CustomEmoji`, `Timestamp`, `TimestampStyle`, `MessageURL`, and `Color*` constants (`ColorBlurple`, `ColorGreen`, `ColorRed`, etc.).
 
 ### Markdown Helpers and Safe Escaping
 

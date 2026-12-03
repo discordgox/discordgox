@@ -8,16 +8,20 @@ Build interactive message components (buttons, select menus, Components v2 layou
 msgBuilder := builders.NewMessage().
 	SetContent("Choose an action:").
 	AddActionRow(
-		builders.NewPrimaryButton("ticket:claim:42", "Claim"),
-		builders.NewDangerButton("ticket:close:42", "Close"),
-		builders.NewLinkButton("https://discord.com", "Docs"),
+		builders.NewActionRow(
+			builders.NewPrimaryButton("ticket:claim:42", "Claim"),
+			builders.NewDangerButton("ticket:close:42", "Close"),
+			builders.NewLinkButton("https://discord.com", "Docs"),
+		),
 	).
 	AddActionRow(
-		builders.NewStringSelectMenu("role:pick").
-			SetPlaceholder("Select a role").
-			SetMinValues(1).
-			SetMaxValues(1).
-			AddOption("Go Developer", "go", builders.SelectOptionExtra{Description: "Go channel access"}),
+		builders.NewActionRow(
+			builders.NewStringSelectMenu("role:pick").
+				SetPlaceholder("Select a role").
+				SetMinValues(1).
+				SetMaxValues(1).
+				AddOption("Go Developer", "go", "Go channel access", false),
+		),
 	)
 ```
 
@@ -29,7 +33,7 @@ Available helpers in `builders`:
 
 ## Parametric Custom ID Routing
 
-`Router` uses `router.Matcher` to match both colon-style (`prefix:{param}`, `prefix/:param`) and slash-style custom IDs, plus trailing wildcards (`*{rest}`):
+`Router` uses `router.Matcher` to match both colon-style (`prefix:{param}`, `prefix/:param`) and slash-style custom IDs, plus trailing wildcards (`{rest...}` or trailing `*`):
 
 ```go
 r.MustButton("ticket:{action}:{id}", func(c *discord.InteractionContext) error {
@@ -59,7 +63,7 @@ When using Components v2 (`Container`, `Section`, `TextDisplay`, `Thumbnail`, `M
 ```go
 card := builders.NewMessage().
 	UseComponentsV2().
-	AddContainer(
+	AddComponents(
 		builders.NewContainer().
 			SetAccentColor(0x5865F2).
 			AddSection(
@@ -77,7 +81,7 @@ card := builders.NewMessage().
 
 ## Modals
 
-Build modals using `NewLabel` (wrapping `NewTextInput`, select menus, or `NewFileUpload`) or legacy `AddActionRow(NewTextInput(...))`:
+Build modals using `NewLabel` (wrapping `NewTextInput`, select menus, or `NewFileUpload`) or legacy `AddActionRow(NewActionRow(NewTextInput(...)))`:
 
 ```go
 modal := builders.NewModal("feedback:submit:99", "Send Feedback").
