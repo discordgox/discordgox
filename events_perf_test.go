@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"log/slog"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/discordgox/discordgox/cache"
+	"github.com/discordgox/discordgox/types"
 )
 
 func TestOnceHandlerFiresExactlyOnceConcurrently(t *testing.T) {
@@ -309,5 +311,121 @@ func BenchmarkHandleGatewayDispatchMessageCreate(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		c.handleGatewayDispatch(ctx, 0, "MESSAGE_CREATE", payload)
+	}
+}
+
+func TestOnceHandlerPrunedAfterFire(t *testing.T) {
+	t.Run("direct", func(t *testing.T) {
+		c, err := New("", WithSyncEvents(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var count atomic.Int32
+		Once(c, func(*MessageCreateEvent) {
+			count.Add(1)
+		})
+		emit(c, &MessageCreateEvent{ShardID: 0})
+		if count.Load() != 1 {
+			t.Fatalf("once count = %d, want 1", count.Load())
+		}
+		if hasListeners[*MessageCreateEvent](c) {
+			t.Fatal("expected fired Once listener to be pruned")
+		}
+		snap := c.handlerSnapshot.Load()
+		if snap != nil && len((*snap)[reflect.TypeFor[*MessageCreateEvent]()]) != 0 {
+			t.Fatalf("snapshot retained fired Once handler: len=%d", len((*snap)[reflect.TypeFor[*MessageCreateEvent]()]))
+		}
+	})
+
+	t.Run("ordered pool", func(t *testing.T) {
+		c, err := New("", WithOrderedChannelEvents(8))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.eventPool.Close()
+
+		var persist, once atomic.Int32
+		done := make(chan struct{}, 2)
+		On(c, func(*MessageCreateEvent) {
+			persist.Add(1)
+			done <- struct{}{}
+		})
+		Once(c, func(*MessageCreateEvent) {
+			once.Add(1)
+		})
+
+		ev := &MessageCreateEvent{Message: &Message{Data: types.MessageData{ChannelID: 55}}}
+		emit(c, ev)
+		<-done
+
+		snap := c.handlerSnapshot.Load()
+		typ := reflect.TypeFor[*MessageCreateEvent]()
+		if snap == nil || len((*snap)[typ]) != 1 {
+			t.Fatalf("ordered pool snapshot len = %d, want 1 persistent handler", len((*snap)[typ]))
+		}
+
+		emit(c, ev)
+		<-done
+		if persist.Load() != 2 || once.Load() != 1 {
+			t.Fatalf("persist=%d once=%d, want 2/1", persist.Load(), once.Load())
+		}
+	})
+}
+
+func TestOnceHandlerNotConsumedOnOrderedOverflowDrop(t *testing.T) {
+	warnHandler := &captureEventWarnHandler{}
+	c, err := New("",
+		WithMaxEventConcurrency(1),
+		WithOrderedChannelOverflow(OrderedOverflowDrop),
+		WithLogger(slog.New(warnHandler)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gate := make(chan struct{})
+	started := make(chan struct{}, 1)
+	On(c, func(*TypingStartEvent) {
+		started <- struct{}{}
+		<-gate
+	})
+
+	var onceCount atomic.Int32
+	done := make(chan struct{}, 1)
+	Once(c, func(*MessageCreateEvent) {
+		onceCount.Add(1)
+		done <- struct{}{}
+	})
+
+	emit(c, &TypingStartEvent{ShardID: 0})
+	<-started
+
+	// Semaphore is full, so this dispatch is dropped and must not consume the Once handler.
+	emit(c, &MessageCreateEvent{ShardID: 0})
+	if onceCount.Load() != 0 {
+		t.Fatalf("dropped event still ran Once handler (%d)", onceCount.Load())
+	}
+
+	close(gate)
+	deadline := time.Now().Add(2 * time.Second)
+	for len(c.eventSem) > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(c.eventSem) > 0 {
+		t.Fatal("timed out waiting for eventSem slot release")
+	}
+
+	// Subsequent dispatch executes the unconsumed Once handler and prunes it.
+	emit(c, &MessageCreateEvent{ShardID: 0})
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Once handler never fired after overflow drop")
+	}
+	if onceCount.Load() != 1 {
+		t.Fatalf("onceCount = %d, want 1", onceCount.Load())
+	}
+	if hasListeners[*MessageCreateEvent](c) {
+		t.Fatal("expected fired Once listener to be pruned after execution")
 	}
 }
