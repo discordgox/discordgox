@@ -115,7 +115,9 @@ func (c *Client) PaginateGuildBans(ctx context.Context, guildID snowflake.ID, pa
 			return items, 0, err
 		}
 		if useBefore {
-			return items, items[0].User.ID, nil
+			nextCursor := items[0].User.ID
+			slices.Reverse(items)
+			return items, nextCursor, nil
 		}
 		return items, items[len(items)-1].User.ID, nil
 	})

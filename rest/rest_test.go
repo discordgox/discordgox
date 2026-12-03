@@ -737,3 +737,39 @@ func TestClientDoXRateLimitScopeGlobalFlag(t *testing.T) {
 		t.Fatalf("Metrics.OnRESTRateLimit global flags = %v, want [true]", metricGlob)
 	}
 }
+
+func TestPaginateGuildBansBeforeYieldsDescendingOrder(t *testing.T) {
+	var cursors []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		before := r.URL.Query().Get("before")
+		cursors = append(cursors, before)
+		switch before {
+		case "50":
+			// Discord returns bans sorted ascending by user.id even when querying with ?before=.
+			_, _ = w.Write([]byte(`[{"user":{"id":"30","username":"u30"}},{"user":{"id":"40","username":"u40"}}]`))
+		case "30":
+			_, _ = w.Write([]byte(`[{"user":{"id":"10","username":"u10"}},{"user":{"id":"20","username":"u20"}}]`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	c := New("tok", WithBaseURL(srv.URL+"/api"), WithRateLimitOffset(0))
+	var gotIDs []snowflake.ID
+	for ban, err := range c.PaginateGuildBans(t.Context(), 100, GetGuildBansParams{Before: 50, Limit: 2}) {
+		if err != nil {
+			t.Fatalf("PaginateGuildBans Before error: %v", err)
+		}
+		gotIDs = append(gotIDs, ban.User.ID)
+	}
+	wantIDs := []snowflake.ID{40, 30, 20, 10}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("PaginateGuildBans(Before) yielded %v, want descending %v", gotIDs, wantIDs)
+	}
+	wantCursors := []string{"50", "30", "10"}
+	if !slices.Equal(cursors, wantCursors) {
+		t.Fatalf("requested before cursors = %v, want %v", cursors, wantCursors)
+	}
+}
