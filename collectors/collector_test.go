@@ -232,3 +232,73 @@ func TestCollectorConcurrentPushRace(t *testing.T) {
 		t.Fatalf("Collected len = %d, want 50", got)
 	}
 }
+
+func TestCollectorPreCancelledContextSkipsSubscribe(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	var subscribed atomic.Int32
+	c := collectors.New(ctx, collectors.Options[int]{Max: 5}, func(push func(int) bool) func() {
+		subscribed.Add(1)
+		return nil
+	})
+
+	<-c.Done()
+	if got := subscribed.Load(); got != 0 {
+		t.Fatalf("subscribe called %d times on cancelled context, want 0", got)
+	}
+	if got := c.EndReason(); got != collectors.EndReasonContext {
+		t.Fatalf("EndReason = %q, want %q", got, collectors.EndReasonContext)
+	}
+}
+
+func TestCollectorEventsUnblockedOnParentCancel(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	const total = 25
+	c := collectors.New(ctx, collectors.Options[int]{
+		Max:        total,
+		BufferSize: 1,
+	}, nil)
+
+	for i := range total {
+		c.Push(i)
+	}
+	<-c.Done()
+
+	ch := c.Events()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+
+	for len(ch) < 1 {
+		select {
+		case <-deadline.C:
+			t.Fatal("timed out waiting for pumpEvents to fill events buffer")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	cancel()
+
+	received := 0
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				if received == 0 || received >= total {
+					t.Fatalf("received %d items before close, want in [1, %d)", received, total)
+				}
+				return
+			}
+			received++
+		case <-deadline.C:
+			t.Fatalf("events channel did not close after parent context cancel (received %d)", received)
+		}
+	}
+}
