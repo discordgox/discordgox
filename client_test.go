@@ -1099,3 +1099,37 @@ func TestCacheCtxAndLatestCtxPropagateErrors(t *testing.T) {
 		t.Fatalf("Message.Reactions().CacheCtx = (%v, %v), want errStoreDown", ok, err)
 	}
 }
+
+func TestWithGatewayHandlerQueueSize(t *testing.T) {
+	t.Parallel()
+
+	if _, err := discord.New("Bot token", discord.WithGatewayHandlerQueueSize(-1)); err == nil {
+		t.Fatal("expected error for negative WithGatewayHandlerQueueSize")
+	}
+
+	srv := newMockGatewayREST(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	client, err := discord.New("Bot fake-token",
+		discord.WithIntents(bitfield.IntentGuilds),
+		discord.WithRESTOptions(rest.WithBaseURL(srv.srv.URL+"/api")),
+		discord.WithInitialJitterFunc(func(time.Duration) time.Duration { return 0 }),
+		discord.WithGatewayHandlerQueueSize(16),
+	)
+	if err != nil {
+		t.Fatalf("discord.New: %v", err)
+	}
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = client.Close(context.Background()) }()
+
+	// Connect must wait until queued READY dispatch ran HandleGatewayDispatch.
+	if client.ApplicationID() != 1001 {
+		t.Fatalf("ApplicationID() = %d, want 1001", client.ApplicationID())
+	}
+	if u, ok := client.SelfUser(); !ok || u.ID() != 1001 {
+		t.Fatalf("SelfUser() = (%+v, %v), want ID 1001", u, ok)
+	}
+}

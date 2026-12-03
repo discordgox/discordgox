@@ -53,6 +53,7 @@ type clientOptions struct {
 	orderedChannelQueueSize int
 	orderedChannelOverflow  OrderedChannelOverflow
 	maxEventConcurrency     int
+	gatewayHandlerQueueSize int
 	onPanic                 func(event any, recovered any, stack []byte)
 	identifyThrottler       gateway.IdentifyThrottler
 	maxConcurrency          int
@@ -296,6 +297,18 @@ func WithMaxEventConcurrency(n int) ClientOption {
 	}
 }
 
+// WithGatewayHandlerQueueSize configures the per-shard bounded asynchronous Gateway
+// dispatch queue size (0 runs HandleGatewayDispatch inline on the shard reader).
+func WithGatewayHandlerQueueSize(size int) ClientOption {
+	return func(o *clientOptions) error {
+		if size < 0 {
+			return fmt.Errorf("discord: gateway handler queue size cannot be negative, got %d", size)
+		}
+		o.gatewayHandlerQueueSize = size
+		return nil
+	}
+}
+
 // Client is the top-level Discord orchestrator combining REST, multi-shard Gateway,
 // StateCache, Sweeper, Partials, Managers, and typed Event/Collector subscriptions.
 type Client struct {
@@ -422,6 +435,7 @@ func New(token string, opts ...ClientOption) (*Client, error) {
 		Logger:             cfg.logger,
 		Metrics:            cfg.metrics,
 		Handler:            c.handleGatewayDispatch,
+		HandlerQueueSize:   cfg.gatewayHandlerQueueSize,
 		InitialPresence:    cfg.initialPresence,
 		IdentifyWindow:     cfg.identifyWindow,
 		DialOptions:        cfg.dialOptions,
