@@ -127,6 +127,9 @@ func TestBearerEndpointsAndUserClientScopeExpiryChecks(t *testing.T) {
 	if me, err := c.GetCurrentUser(ctx, "Bearer user-tok-1"); err != nil || me.ID != 55 {
 		t.Fatalf("GetCurrentUser with Bearer prefix = (%+v, %v)", me, err)
 	}
+	if me, err := c.GetCurrentUser(ctx, "bearer user-tok-1"); err != nil || me.ID != 55 {
+		t.Fatalf("GetCurrentUser with lowercase bearer prefix = (%+v, %v)", me, err)
+	}
 
 	uc := c.ForToken(fullTok)
 	if authInfo, err := uc.Authorization(ctx); err != nil || authInfo.Application.ID != 10 {
@@ -316,5 +319,30 @@ func TestUserClientSingleFlightRefreshAndEnsureFresh(t *testing.T) {
 	defer rtMu.Unlock()
 	if len(seenRefreshTokens) != 2 || seenRefreshTokens[0] != "ref-0" || seenRefreshTokens[1] != "ref-1" {
 		t.Fatalf("seen refresh tokens = %v, want [ref-0 ref-1]", seenRefreshTokens)
+	}
+}
+
+func TestNormalizeAuthSchemeCaseInsensitive(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		fn   func(string) string
+		in   string
+		want string
+	}{
+		{normalizeBearerToken, "bearer tok", "tok"},
+		{normalizeBearerToken, "BEARER  tok ", "tok"},
+		{normalizeBearerToken, "Bearer\ttok", "tok"},
+		{normalizeBearerToken, "Bearer ", ""},
+		{normalizeBearerToken, "Bearer", ""},
+		{normalizeBearerToken, "BearerTokenNoSpace", "BearerTokenNoSpace"},
+		{normalizeBotToken, "bot sec", "sec"},
+		{normalizeBotToken, "BOT\tsec", "sec"},
+		{normalizeBotToken, "Bot ", ""},
+		{normalizeBotToken, "BotTokenNoSpace", "BotTokenNoSpace"},
+	} {
+		if got := tc.fn(tc.in); got != tc.want {
+			t.Fatalf("normalize(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

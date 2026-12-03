@@ -13,14 +13,25 @@ import (
 	"github.com/discordgox/discordgox/types"
 )
 
-func normalizeBearerToken(raw string) string {
+func stripAuthScheme(raw, scheme string) string {
 	trimmed := strings.TrimSpace(raw)
-	return strings.TrimSpace(strings.TrimPrefix(trimmed, "Bearer "))
+	if len(trimmed) > len(scheme) &&
+		strings.EqualFold(trimmed[:len(scheme)], scheme) &&
+		(trimmed[len(scheme)] == ' ' || trimmed[len(scheme)] == '\t') {
+		return strings.TrimSpace(trimmed[len(scheme)+1:])
+	}
+	if strings.EqualFold(trimmed, scheme) {
+		return ""
+	}
+	return trimmed
+}
+
+func normalizeBearerToken(raw string) string {
+	return stripAuthScheme(raw, "Bearer")
 }
 
 func normalizeBotToken(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	return strings.TrimSpace(strings.TrimPrefix(trimmed, "Bot "))
+	return stripAuthScheme(raw, "Bot")
 }
 
 // GetCurrentAuthorization fetches token authorization details via GET /oauth2/@me.
