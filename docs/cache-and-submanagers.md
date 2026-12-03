@@ -82,7 +82,7 @@ members, err := guild.Members().CacheAll(ctx)
 member, err := guild.Members().Fetch(ctx, userID)
 
 // Paginate channel messages with iter.Seq2:
-for msg, err := range channel.Messages().Paginate(ctx, rest.GetMessagesParams{Limit: option.Some(50)}) {
+for msg, err := range channel.Messages().Paginate(ctx, rest.GetMessagesParams{Limit: 50}) {
 	if err != nil {
 		return err
 	}

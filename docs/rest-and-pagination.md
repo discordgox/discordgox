@@ -71,7 +71,7 @@ Files without a seeker below the buffer threshold are encoded in memory once. Fi
 Instead of manual cursor loops, range over `Paginate*` helpers using Go's `iter.Seq2`:
 
 ```go
-for msg, err := range client.REST.PaginateMessages(ctx, channelID, rest.GetMessagesParams{Limit: option.Some(100)}) {
+for msg, err := range client.REST.PaginateMessages(ctx, channelID, rest.GetMessagesParams{Limit: 100}) {
 	if err != nil {
 		return err
 	}

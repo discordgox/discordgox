@@ -18,8 +18,8 @@ weatherCmd := builders.NewSlashCommand("weather", "Check city weather").
 	)
 
 r.MustCommand(weatherCmd, func(c *discord.InteractionContext) error {
-	city := c.Options().StringValue("city")
-	ephemeral := c.Options().BoolValue("ephemeral")
+	city, _ := c.Options().String("city")
+	ephemeral, _ := c.Options().Bool("ephemeral")
 	_, err := c.ReplyContent(c.Context(), "Weather for "+city+": clear", ephemeral)
 	return err
 })
@@ -49,7 +49,7 @@ r.SubcommandGroup("admin", "role", "create", handleRoleCreate)
 
 ```go
 r.AutocompleteOption("weather", "city", func(c *discord.InteractionContext) error {
-	_, focusedVal, _, _ := c.Options().Focused()
+	_, _, focusedVal, _ := c.Options().Focused()
 	return c.Autocomplete(c.Context(),
 		types.ApplicationCommandOptionChoice{Name: focusedVal + " (TR)", Value: focusedVal},
 	)
@@ -66,10 +66,10 @@ r.MustCommand(builders.NewUserContextCommand("User Info"), func(c *discord.Inter
 
 `c.Options()` (or `interaction.Options()`) returns `*discord.OptionResolver`:
 
-- Strings: `String(name)` -> `(string, bool)`, `StringValue(name)` -> `string`
-- Integers / Floats / Bools: `Int(name)` (`(int64, bool)`), `Float(name)`, `Bool(name)` (and `*Value` zero-default variants)
+- Strings: `String(name)` -> `(string, bool)`
+- Integers / Floats / Bools: `Int(name)` (`(int64, bool)`), `Float(name)` (`(float64, bool)`), `Bool(name)` (`(bool, bool)`)
 - Discord objects (merged from `resolved` + `StateCache`): `User(name)`, `Member(name)`, `Role(name)`, `Channel(name)`, `Attachment(name)`
-- Subcommands & focus: `Subcommand()`, `SubcommandGroup()`, `Focused()` -> `(optionName, stringValue, optionType, ok)`
+- Subcommands & focus: `Subcommand()`, `SubcommandGroup()`, `Focused()` -> `(name, typ, value, ok)`
 
 ## Sync vs. SmartSync
 

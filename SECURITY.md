@@ -6,7 +6,7 @@ Security fixes are applied to the latest `v0.x` release and `main`.
 
 | Version | Supported |
 | :--- | :--- |
-| `v0.1.x` / `main` | Yes |
+| `v0.2.x` / `main` | Yes |
 
 ## Reporting a Vulnerability
 
