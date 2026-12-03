@@ -371,10 +371,15 @@ func (m *MessageBuilder) Build() (rest.CreateMessageParams, error) {
 		return rest.CreateMessageParams{}, err
 	}
 
+	var replyRef *types.MessageReferenceData
+	if m.replyRef != nil {
+		cp := *m.replyRef
+		replyRef = &cp
+	}
 	params := rest.CreateMessageParams{
 		Content:          m.content,
 		TTS:              m.tts,
-		MessageReference: m.replyRef,
+		MessageReference: replyRef,
 		Files:            slices.Clone(m.files),
 	}
 	if len(params.Files) > 0 {
@@ -449,12 +454,13 @@ func (m *MessageBuilder) BuildEdit() (rest.EditMessageParams, error) {
 
 // BuildInteractionReply validates and constructs a ChannelMessageWithSource InteractionCallbackResponse.
 func (m *MessageBuilder) BuildInteractionReply(ephemeral bool) (types.InteractionCallbackResponse, []rest.File, error) {
-	if ephemeral {
-		m.SetEphemeral(true)
-	}
 	params, err := m.Build()
 	if err != nil {
 		return types.InteractionCallbackResponse{}, nil, err
+	}
+	flags := params.Flags
+	if ephemeral {
+		flags = option.Some(flags.ValueOr(0) | bitfield.MessageFlagEphemeral)
 	}
 
 	data := &types.InteractionCallbackData{
@@ -462,7 +468,7 @@ func (m *MessageBuilder) BuildInteractionReply(ephemeral bool) (types.Interactio
 		Content:         params.Content,
 		Embeds:          params.Embeds,
 		AllowedMentions: params.AllowedMentions,
-		Flags:           params.Flags,
+		Flags:           flags,
 		Components:      params.Components,
 		Attachments:     params.Attachments,
 		Poll:            params.Poll,

@@ -678,14 +678,11 @@ func (i *Interaction) FollowUp(ctx context.Context, params rest.CreateMessagePar
 
 // FollowUpBuilder validates b and sends it as an interaction followup message.
 func (i *Interaction) FollowUpBuilder(ctx context.Context, b *builders.MessageBuilder, ephemeral bool) (*Message, error) {
-	if ephemeral {
-		b.SetEphemeral(true)
-	}
 	params, err := b.Build()
 	if err != nil {
 		return nil, err
 	}
-	return i.FollowUp(ctx, params, false)
+	return i.FollowUp(ctx, params, ephemeral)
 }
 
 // ShowModal responds to the interaction by opening a popup Modal.

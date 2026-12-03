@@ -7,6 +7,8 @@ import (
 
 	"github.com/discordgox/discordgox/bitfield"
 	"github.com/discordgox/discordgox/formatters"
+	"github.com/discordgox/discordgox/option"
+	"github.com/discordgox/discordgox/snowflake"
 	"github.com/discordgox/discordgox/types"
 )
 
@@ -195,5 +197,40 @@ func TestPollBuilderValidation(t *testing.T) {
 
 	if err := NewPoll("soru").AddAnswer("tek", nil).SetDurationHours(900).Validate(); err == nil {
 		t.Fatal("expected duration > 768h validation error")
+	}
+}
+
+func TestMessageBuilderImmutabilityOnReplyAndCloneRef(t *testing.T) {
+	mb := NewMessage().
+		SetContent("reusable").
+		SetReply(100, true)
+
+	ephResp, _, err := mb.BuildInteractionReply(true)
+	if err != nil {
+		t.Fatalf("BuildInteractionReply(true): %v", err)
+	}
+	if !ephResp.Data.Flags.ValueOr(0).Has(bitfield.MessageFlagEphemeral) {
+		t.Fatalf("expected MessageFlagEphemeral on ephemeral reply, got %v", ephResp.Data.Flags)
+	}
+
+	pubResp, _, err := mb.BuildInteractionReply(false)
+	if err != nil {
+		t.Fatalf("BuildInteractionReply(false): %v", err)
+	}
+	if pubResp.Data.Flags.ValueOr(0).Has(bitfield.MessageFlagEphemeral) {
+		t.Fatalf("ephemeral BuildInteractionReply(true) mutated builder for subsequent non-ephemeral reply: %v", pubResp.Data.Flags)
+	}
+
+	p1, err := mb.Build()
+	if err != nil {
+		t.Fatalf("Build #1: %v", err)
+	}
+	p1.MessageReference.MessageID = option.Some(snowflake.ID(999))
+	p2, err := mb.Build()
+	if err != nil {
+		t.Fatalf("Build #2: %v", err)
+	}
+	if p2.MessageReference == nil || p2.MessageReference.MessageID.ValueOr(0) != 100 {
+		t.Fatalf("mutating Build().MessageReference leaked into builder: %+v", p2.MessageReference)
 	}
 }

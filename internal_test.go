@@ -1149,3 +1149,38 @@ func TestPhase2ExtHardeningAndHooks(t *testing.T) {
 		t.Fatal("Client.Start did not return after external Close")
 	}
 }
+
+func TestFollowUpBuilderDoesNotMutateMessageBuilder(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(raw))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"700","channel_id":"200","content":"ok","timestamp":"2026-01-01T00:00:00Z"}`))
+	}))
+	defer srv.Close()
+
+	c, err := New("Bot tok", WithRESTOptions(rest.WithBaseURL(srv.URL+"/api")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inter := &Interaction{
+		Client: c,
+		Data:   types.InteractionData{ID: 1, ApplicationID: 999, Token: "tok"},
+	}
+
+	mb := builders.NewMessage().SetContent("reusable followup")
+	if _, err := inter.FollowUpBuilder(t.Context(), mb, true); err != nil {
+		t.Fatalf("FollowUpBuilder(true): %v", err)
+	}
+	params, err := mb.Build()
+	if err != nil {
+		t.Fatalf("Build after FollowUpBuilder(true): %v", err)
+	}
+	if params.Flags.ValueOr(0).Has(bitfield.MessageFlagEphemeral) {
+		t.Fatalf("FollowUpBuilder(true) mutated caller MessageBuilder flags: %v", params.Flags)
+	}
+	if len(bodies) != 1 || !strings.Contains(bodies[0], fmt.Sprintf(`"flags":%d`, bitfield.MessageFlagEphemeral)) {
+		t.Fatalf("expected ephemeral flag in followup payload, got %v", bodies)
+	}
+}
