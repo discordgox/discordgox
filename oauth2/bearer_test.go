@@ -4,8 +4,13 @@ import (
 	"context"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,5 +172,149 @@ func TestBearerEndpointsAndUserClientScopeExpiryChecks(t *testing.T) {
 	fresh, refreshed, err := uc.EnsureFresh(ctx)
 	if err != nil || !refreshed || fresh.AccessToken != "user-tok-2" || uc.Token().AccessToken != "user-tok-2" {
 		t.Fatalf("UserClient.EnsureFresh = (%+v, %v, %v)", fresh, refreshed, err)
+	}
+}
+
+func TestUserClientSingleFlightRefreshAndEnsureFresh(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+	var seenRefreshTokens []string
+	var rtMu sync.Mutex
+	var gateMu sync.Mutex
+	gate := make(chan struct{})
+	started := make(chan struct{}, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		vals, _ := url.ParseQuery(string(body))
+		n := calls.Add(1)
+		rtMu.Lock()
+		seenRefreshTokens = append(seenRefreshTokens, vals.Get("refresh_token"))
+		rtMu.Unlock()
+
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		gateMu.Lock()
+		g := gate
+		gateMu.Unlock()
+		<-g
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = jsonv2.MarshalWrite(w, map[string]any{
+			"access_token":  "acc-" + strconv.Itoa(int(n)),
+			"token_type":    "Bearer",
+			"expires_in":    3600,
+			"refresh_token": "ref-" + strconv.Itoa(int(n)),
+			"scope":         "identify",
+		})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	c, err := New(
+		snowflake.ID(11),
+		"secret",
+		WithClock(func() time.Time { return now }),
+		WithRESTOptions(rest.WithBaseURL(srv.URL+"/api"), rest.WithDisableRateLimiter(true)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	uc := c.ForToken(Token{
+		AccessToken:  "stale-acc",
+		RefreshToken: "ref-0",
+		ExpiresAt:    now.Add(-time.Minute),
+	})
+
+	// 1. 8 concurrent EnsureFresh calls share one HTTP refresh and receive the rotated token.
+	const workers = 8
+	var wg sync.WaitGroup
+	results := make([]Token, workers)
+	refreshedFlags := make([]bool, workers)
+	errs := make([]error, workers)
+	ready := make(chan struct{})
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-ready
+			results[idx], refreshedFlags[idx], errs[idx] = uc.EnsureFresh(context.Background())
+		}(i)
+	}
+	close(ready)
+	<-started
+	time.Sleep(25 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("concurrent EnsureFresh calls = %d, want 1", got)
+	}
+	for i := range workers {
+		if errs[i] != nil || !refreshedFlags[i] || results[i].AccessToken != "acc-1" || results[i].RefreshToken != "ref-1" {
+			t.Fatalf("worker %d got (%+v, refreshed=%v, err=%v), want acc-1/ref-1", i, results[i], refreshedFlags[i], errs[i])
+		}
+	}
+	if cur := uc.Token(); cur.AccessToken != "acc-1" || cur.RefreshToken != "ref-1" {
+		t.Fatalf("uc.Token() = %+v, want acc-1/ref-1", cur)
+	}
+
+	// Subsequent EnsureFresh sees fresh token with no HTTP call.
+	tok, ref, err := uc.EnsureFresh(context.Background())
+	if err != nil || ref || tok.AccessToken != "acc-1" || calls.Load() != 1 {
+		t.Fatalf("post-refresh EnsureFresh = (%+v, %v, %v), calls=%d", tok, ref, err, calls.Load())
+	}
+
+	// 2. Concurrent Refresh + waiter context cancellation share single-flight and do not abort the initiator.
+	gateMu.Lock()
+	gate = make(chan struct{})
+	gateMu.Unlock()
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var wg2 sync.WaitGroup
+	var resRefresh Token
+	var errRefresh error
+	wg2.Add(1)
+	go func() {
+		defer wg2.Done()
+		resRefresh, errRefresh = uc.Refresh(cancelCtx)
+	}()
+	<-started
+
+	var resWaiter Token
+	var errWaiter error
+	waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+	wg2.Add(1)
+	go func() {
+		defer wg2.Done()
+		resWaiter, errWaiter = uc.Refresh(waiterCtx)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	cancelWaiter()
+
+	gateMu.Lock()
+	close(gate)
+	gateMu.Unlock()
+	wg2.Wait()
+
+	if !errors.Is(errWaiter, context.Canceled) {
+		t.Fatalf("canceled waiter err = %v, want context.Canceled (tok=%+v)", errWaiter, resWaiter)
+	}
+	if errRefresh != nil || resRefresh.AccessToken != "acc-2" || resRefresh.RefreshToken != "ref-2" {
+		t.Fatalf("initiator Refresh = (%+v, %v), want acc-2/ref-2", resRefresh, errRefresh)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("total refresh calls = %d, want 2", calls.Load())
+	}
+	rtMu.Lock()
+	defer rtMu.Unlock()
+	if len(seenRefreshTokens) != 2 || seenRefreshTokens[0] != "ref-0" || seenRefreshTokens[1] != "ref-1" {
+		t.Fatalf("seen refresh tokens = %v, want [ref-0 ref-1]", seenRefreshTokens)
 	}
 }
