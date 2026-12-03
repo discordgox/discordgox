@@ -19,6 +19,11 @@ type JoinVoiceOptions struct {
 	Timeout    time.Duration
 }
 
+type activeVoiceJoin struct {
+	id     uint64
+	cancel context.CancelFunc
+}
+
 type voiceStateUpdatePayload struct {
 	GuildID   Snowflake                  `json:"guild_id"`
 	ChannelID option.Nullable[Snowflake] `json:"channel_id"`
@@ -92,7 +97,13 @@ func (c *Client) handleVoiceServerUpdate(ev *VoiceServerUpdateEvent) {
 	}
 
 	ep, ok := ev.Endpoint.Get()
-	if !ok || ep == "" || ev.Token == "" {
+	if !ok || ep == "" {
+		if err := vc.Suspend(); err != nil && vc.Status() != voice.StatusClosed && c.Logger != nil {
+			c.Logger.Warn("voice server suspend failed", "guild_id", ev.GuildID, "err", err)
+		}
+		return
+	}
+	if ev.Token == "" {
 		return
 	}
 	if err := vc.UpdateServer(ep, ev.Token); err != nil && vc.Status() != voice.StatusClosed && c.Logger != nil {
@@ -121,14 +132,108 @@ func (c *Client) JoinVoice(ctx context.Context, guildID, channelID Snowflake, op
 	if len(opts) > 0 {
 		cfg = opts[0]
 	}
-	waitCtx := ctx
-	var cancel context.CancelFunc
+	var (
+		waitCtx context.Context
+		cancel  context.CancelFunc
+	)
 	if cfg.Timeout > 0 {
 		waitCtx, cancel = context.WithTimeout(ctx, cfg.Timeout)
-		defer cancel()
 	} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		waitCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
+	} else {
+		waitCtx, cancel = context.WithCancel(ctx)
+	}
+	defer cancel()
+
+	c.voiceMu.Lock()
+	if c.voiceClosing {
+		c.voiceMu.Unlock()
+		return nil, errors.New("discord: client is closing")
+	}
+	if prevJoin := c.voiceJoins[guildID]; prevJoin != nil && prevJoin.cancel != nil {
+		prevJoin.cancel()
+	}
+	c.nextVoiceJoinID++
+	joinID := c.nextVoiceJoinID
+	if c.voiceJoins == nil {
+		c.voiceJoins = make(map[Snowflake]*activeVoiceJoin)
+	}
+	c.voiceJoins[guildID] = &activeVoiceJoin{id: joinID, cancel: cancel}
+
+	existingVC := c.voiceConns[guildID]
+	canMoveExisting := existingVC != nil && existingVC.Status() != voice.StatusClosed && cfg.DAVEEngine == nil
+	if !canMoveExisting {
+		c.voiceJoining[guildID]++
+	}
+	c.voiceMu.Unlock()
+
+	joiningHeld := !canMoveExisting
+	cleanupJoinState := func() {
+		c.voiceMu.Lock()
+		if cur := c.voiceJoins[guildID]; cur != nil && cur.id == joinID {
+			delete(c.voiceJoins, guildID)
+		}
+		if joiningHeld {
+			if n := c.voiceJoining[guildID]; n <= 1 {
+				delete(c.voiceJoining, guildID)
+			} else {
+				c.voiceJoining[guildID] = n - 1
+			}
+			joiningHeld = false
+		}
+		c.voiceMu.Unlock()
+	}
+	defer cleanupJoinState()
+
+	if canMoveExisting {
+		movedCh := make(chan string, 1)
+		unsubMove := On(c, func(ev *VoiceStateUpdateEvent) {
+			if ev == nil || ev.After.GuildID.ValueOr(0) != guildID || ev.After.UserID != selfID {
+				return
+			}
+			ch, hasCh := ev.After.ChannelID.Get()
+			if !hasCh || ch != channelID || ev.After.SessionID == "" {
+				return
+			}
+			select {
+			case movedCh <- ev.After.SessionID:
+			default:
+			}
+		})
+		defer unsubMove()
+
+		if err := c.Gateway.SendToGuild(waitCtx, guildID, types.GatewayOpVoiceStateUpdate, voiceStateUpdatePayload{
+			GuildID:   guildID,
+			ChannelID: option.Value(channelID),
+			SelfMute:  cfg.SelfMute,
+			SelfDeaf:  cfg.SelfDeaf,
+		}); err != nil {
+			return nil, err
+		}
+
+		select {
+		case sessID := <-movedCh:
+			unsubMove()
+			if waitCtx.Err() != nil {
+				return nil, waitCtx.Err()
+			}
+			c.voiceMu.Lock()
+			curJoin := c.voiceJoins[guildID]
+			stillValid := !c.voiceClosing && c.voiceConns[guildID] == existingVC && curJoin != nil && curJoin.id == joinID
+			if curJoin != nil && curJoin.id == joinID {
+				delete(c.voiceJoins, guildID)
+			}
+			c.voiceMu.Unlock()
+			if !stillValid {
+				return nil, errors.New("discord: voice join superseded or canceled")
+			}
+			if err := existingVC.UpdateSession(channelID, sessID); err != nil {
+				return nil, err
+			}
+			return existingVC, nil
+		case <-waitCtx.Done():
+			return nil, waitCtx.Err()
+		}
 	}
 
 	var (
@@ -146,27 +251,12 @@ func (c *Client) JoinVoice(ctx context.Context, guildID, channelID Snowflake, op
 		}
 	}
 
-	c.voiceMu.Lock()
-	c.voiceJoining[guildID]++
-	c.voiceMu.Unlock()
-	joined := false
-	defer func() {
-		if !joined {
-			c.voiceMu.Lock()
-			if n := c.voiceJoining[guildID]; n <= 1 {
-				delete(c.voiceJoining, guildID)
-			} else {
-				c.voiceJoining[guildID] = n - 1
-			}
-			c.voiceMu.Unlock()
-		}
-	}()
-
 	unsubState := On(c, func(ev *VoiceStateUpdateEvent) {
 		if ev == nil || ev.After.GuildID.ValueOr(0) != guildID || ev.After.UserID != selfID {
 			return
 		}
-		if ev.After.SessionID == "" {
+		ch, hasCh := ev.After.ChannelID.Get()
+		if !hasCh || ch != channelID || ev.After.SessionID == "" {
 			return
 		}
 		mu.Lock()
@@ -204,12 +294,18 @@ func (c *Client) JoinVoice(ctx context.Context, guildID, channelID Snowflake, op
 	select {
 	case <-bothReady:
 	case <-waitCtx.Done():
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cleanupCancel()
-		_ = c.Gateway.SendToGuild(cleanupCtx, guildID, types.GatewayOpVoiceStateUpdate, voiceStateUpdatePayload{
-			GuildID:   guildID,
-			ChannelID: option.Null[Snowflake](),
-		})
+		c.voiceMu.Lock()
+		curJoin := c.voiceJoins[guildID]
+		shouldSendNull := !c.voiceClosing && curJoin != nil && curJoin.id == joinID
+		c.voiceMu.Unlock()
+		if shouldSendNull {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cleanupCancel()
+			_ = c.Gateway.SendToGuild(cleanupCtx, guildID, types.GatewayOpVoiceStateUpdate, voiceStateUpdatePayload{
+				GuildID:   guildID,
+				ChannelID: option.Null[Snowflake](),
+			})
+		}
 		return nil, waitCtx.Err()
 	}
 
@@ -227,33 +323,60 @@ func (c *Client) JoinVoice(ctx context.Context, guildID, channelID Snowflake, op
 		DAVEEngine: cfg.DAVEEngine,
 		Logger:     c.Logger,
 	})
-	if err := vc.Connect(waitCtx); err != nil {
-		_ = vc.Close(context.Background())
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cleanupCancel()
-		_ = c.Gateway.SendToGuild(cleanupCtx, guildID, types.GatewayOpVoiceStateUpdate, voiceStateUpdatePayload{
-			GuildID:   guildID,
-			ChannelID: option.Null[Snowflake](),
-		})
-		return nil, err
-	}
 
 	unsubState()
 	unsubServer()
 
+	// Register vc and clear voiceJoining BEFORE vc.Connect so mid-handshake
+	// VOICE_STATE_UPDATE, VOICE_SERVER_UPDATE, LeaveVoice, and Close act on vc.
 	c.voiceMu.Lock()
-	if n := c.voiceJoining[guildID]; n <= 1 {
-		delete(c.voiceJoining, guildID)
-	} else {
-		c.voiceJoining[guildID] = n - 1
+	curJoin := c.voiceJoins[guildID]
+	superseded := c.voiceClosing || curJoin == nil || curJoin.id != joinID || waitCtx.Err() != nil
+	if curJoin != nil && curJoin.id == joinID {
+		delete(c.voiceJoins, guildID)
+	}
+	if joiningHeld {
+		if n := c.voiceJoining[guildID]; n <= 1 {
+			delete(c.voiceJoining, guildID)
+		} else {
+			c.voiceJoining[guildID] = n - 1
+		}
+		joiningHeld = false
+	}
+	if superseded {
+		c.voiceMu.Unlock()
+		_ = vc.Close(context.Background())
+		if waitCtx.Err() != nil {
+			return nil, waitCtx.Err()
+		}
+		return nil, errors.New("discord: voice join superseded or canceled")
 	}
 	prev := c.voiceConns[guildID]
 	c.voiceConns[guildID] = vc
 	c.voiceMu.Unlock()
-	joined = true
 
 	if prev != nil {
 		_ = prev.Close(context.Background())
+	}
+
+	if err := vc.Connect(waitCtx); err != nil {
+		_ = vc.Close(context.Background())
+		c.voiceMu.Lock()
+		stillOwned := c.voiceConns[guildID] == vc
+		isClosing := c.voiceClosing
+		if stillOwned {
+			delete(c.voiceConns, guildID)
+		}
+		c.voiceMu.Unlock()
+		if stillOwned && !isClosing {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cleanupCancel()
+			_ = c.Gateway.SendToGuild(cleanupCtx, guildID, types.GatewayOpVoiceStateUpdate, voiceStateUpdatePayload{
+				GuildID:   guildID,
+				ChannelID: option.Null[Snowflake](),
+			})
+		}
+		return nil, err
 	}
 
 	return vc, nil
@@ -276,6 +399,10 @@ func (c *Client) LeaveVoice(ctx context.Context, guildID Snowflake) error {
 		return nil
 	}
 	c.voiceMu.Lock()
+	if activeJoin := c.voiceJoins[guildID]; activeJoin != nil && activeJoin.cancel != nil {
+		activeJoin.cancel()
+		delete(c.voiceJoins, guildID)
+	}
 	vc := c.voiceConns[guildID]
 	delete(c.voiceConns, guildID)
 	c.voiceMu.Unlock()
@@ -294,6 +421,13 @@ func (c *Client) LeaveVoice(ctx context.Context, guildID Snowflake) error {
 
 func (c *Client) closeAllVoice(ctx context.Context) {
 	c.voiceMu.Lock()
+	c.voiceClosing = true
+	for gid, activeJoin := range c.voiceJoins {
+		if activeJoin != nil && activeJoin.cancel != nil {
+			activeJoin.cancel()
+		}
+		delete(c.voiceJoins, gid)
+	}
 	conns := make([]*voice.Connection, 0, len(c.voiceConns))
 	for gid, vc := range c.voiceConns {
 		if vc != nil {
