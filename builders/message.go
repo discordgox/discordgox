@@ -299,10 +299,15 @@ func (m *MessageBuilder) Validate() error {
 	if len(m.embeds) > 10 {
 		errs = append(errs, ValidationError{Builder: "Message", Field: "embeds", Message: "must contain 10 or fewer embeds"})
 	}
+	totalEmbedChars := 0
 	for i, e := range m.embeds {
 		if err := e.Validate(); err != nil {
 			errs = append(errs, ValidationError{Builder: "Message", Field: fmt.Sprintf("embeds[%d]", i), Message: err.Error()})
 		}
+		totalEmbedChars += e.TotalCharacters()
+	}
+	if totalEmbedChars > 6000 {
+		errs = append(errs, ValidationError{Builder: "Message", Field: "embeds", Message: "combined embed character count must be 6000 or fewer"})
 	}
 
 	if m.poll != nil {
@@ -342,6 +347,11 @@ func (m *MessageBuilder) Validate() error {
 		if len(m.components) > 5 {
 			errs = append(errs, ValidationError{Builder: "Message", Field: "components", Message: "legacy messages allow at most 5 ActionRow components"})
 		}
+		for i, comp := range builtComps {
+			if comp.Value == nil || comp.Value.ComponentType() != types.ComponentTypeActionRow {
+				errs = append(errs, ValidationError{Builder: "Message", Field: fmt.Sprintf("components[%d]", i), Message: "legacy messages only allow ActionRow top-level components"})
+			}
+		}
 		if (!hasContent || contentVal == "") && len(m.embeds) == 0 && len(m.components) == 0 && m.poll == nil && len(m.files) == 0 {
 			errs = append(errs, ValidationError{Builder: "Message", Message: "message cannot be completely empty"})
 		}
@@ -371,10 +381,15 @@ func (m *MessageBuilder) Build() (rest.CreateMessageParams, error) {
 		return rest.CreateMessageParams{}, err
 	}
 
+	var replyRef *types.MessageReferenceData
+	if m.replyRef != nil {
+		cp := *m.replyRef
+		replyRef = &cp
+	}
 	params := rest.CreateMessageParams{
 		Content:          m.content,
 		TTS:              m.tts,
-		MessageReference: m.replyRef,
+		MessageReference: replyRef,
 		Files:            slices.Clone(m.files),
 	}
 	if len(params.Files) > 0 {
@@ -449,12 +464,13 @@ func (m *MessageBuilder) BuildEdit() (rest.EditMessageParams, error) {
 
 // BuildInteractionReply validates and constructs a ChannelMessageWithSource InteractionCallbackResponse.
 func (m *MessageBuilder) BuildInteractionReply(ephemeral bool) (types.InteractionCallbackResponse, []rest.File, error) {
-	if ephemeral {
-		m.SetEphemeral(true)
-	}
 	params, err := m.Build()
 	if err != nil {
 		return types.InteractionCallbackResponse{}, nil, err
+	}
+	flags := params.Flags
+	if ephemeral {
+		flags = option.Some(flags.ValueOr(0) | bitfield.MessageFlagEphemeral)
 	}
 
 	data := &types.InteractionCallbackData{
@@ -462,7 +478,7 @@ func (m *MessageBuilder) BuildInteractionReply(ephemeral bool) (types.Interactio
 		Content:         params.Content,
 		Embeds:          params.Embeds,
 		AllowedMentions: params.AllowedMentions,
-		Flags:           params.Flags,
+		Flags:           flags,
 		Components:      params.Components,
 		Attachments:     params.Attachments,
 		Poll:            params.Poll,

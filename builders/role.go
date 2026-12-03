@@ -2,10 +2,9 @@ package builders
 
 import (
 	"fmt"
-	"strconv"
-	"strings"
 
 	"github.com/discordgox/discordgox/bitfield"
+	"github.com/discordgox/discordgox/formatters"
 	"github.com/discordgox/discordgox/option"
 	"github.com/discordgox/discordgox/rest"
 	"github.com/discordgox/discordgox/types"
@@ -68,17 +67,13 @@ func (b *RoleBuilder) SetColor(rgb int) *RoleBuilder {
 	return b
 }
 
-// SetHexColor parses a hex RGB color string (e.g. "#5865F2" or "5865F2") into the role color.
+// SetHexColor parses a hex RGB color string (e.g. "#5865F2" or "0x5865F2") into the role color.
 func (b *RoleBuilder) SetHexColor(hex string) error {
-	trimmed := strings.TrimPrefix(strings.TrimSpace(hex), "#")
-	if len(trimmed) != 6 {
-		return fmt.Errorf("builders: invalid hex color %q", hex)
-	}
-	v, err := strconv.ParseInt(trimmed, 16, 32)
+	v, err := formatters.ParseHexColor(hex)
 	if err != nil {
-		return fmt.Errorf("builders: invalid hex color %q: %w", hex, err)
+		return fmt.Errorf("builders: %w", err)
 	}
-	b.color = option.Value(int(v))
+	b.color = option.Value(v)
 	return nil
 }
 
