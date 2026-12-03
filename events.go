@@ -94,6 +94,28 @@ func (c *Client) removeHandler(typ reflect.Type, id uint64) {
 	}
 }
 
+func (c *Client) pruneFiredOnce(typ reflect.Type) {
+	c.handlerMu.Lock()
+	defer c.handlerMu.Unlock()
+	for _, h := range c.handlers[typ] {
+		if h.once && h.fired.Load() {
+			c.publishHandlersLocked()
+			return
+		}
+	}
+}
+
+func claimOnce(h *handlerEntry, anyOnceFired *bool) bool {
+	if !h.once {
+		return true
+	}
+	if !h.fired.CompareAndSwap(false, true) {
+		return false
+	}
+	*anyOnceFired = true
+	return true
+}
+
 func hasListeners[E any](c *Client) bool {
 	if c == nil {
 		return false
@@ -147,11 +169,15 @@ func emit[E any](c *Client, ev E) {
 				return
 			}
 			toRun := make([]*handlerEntry, 0, len(list))
+			anyOnceFired := false
 			for _, h := range list {
-				if h.once && !h.fired.CompareAndSwap(false, true) {
+				if !claimOnce(h, &anyOnceFired) {
 					continue
 				}
 				toRun = append(toRun, h)
+			}
+			if anyOnceFired {
+				c.pruneFiredOnce(typ)
 			}
 			if len(toRun) == 0 {
 				return
@@ -168,11 +194,15 @@ func emit[E any](c *Client, ev E) {
 		}
 	}
 
+	anyOnceFired := false
 	for _, h := range list {
-		if h.once && !h.fired.CompareAndSwap(false, true) {
+		if h.once && h.fired.Load() {
 			continue
 		}
 		if syncRun {
+			if !claimOnce(h, &anyOnceFired) {
+				continue
+			}
 			func(entry *handlerEntry) {
 				defer c.recoverHandler(ev)
 				entry.fn(ev)
@@ -181,6 +211,10 @@ func emit[E any](c *Client, ev E) {
 			if c.eventOverflow == OrderedOverflowDrop {
 				select {
 				case c.eventSem <- struct{}{}:
+					if !claimOnce(h, &anyOnceFired) {
+						<-c.eventSem
+						continue
+					}
 					go func(entry *handlerEntry) {
 						defer func() { <-c.eventSem }()
 						defer c.recoverHandler(ev)
@@ -193,6 +227,10 @@ func emit[E any](c *Client, ev E) {
 				}
 			} else {
 				c.eventSem <- struct{}{}
+				if !claimOnce(h, &anyOnceFired) {
+					<-c.eventSem
+					continue
+				}
 				go func(entry *handlerEntry) {
 					defer func() { <-c.eventSem }()
 					defer c.recoverHandler(ev)
@@ -200,11 +238,17 @@ func emit[E any](c *Client, ev E) {
 				}(h)
 			}
 		} else {
+			if !claimOnce(h, &anyOnceFired) {
+				continue
+			}
 			go func(entry *handlerEntry) {
 				defer c.recoverHandler(ev)
 				entry.fn(ev)
 			}(h)
 		}
+	}
+	if anyOnceFired {
+		c.pruneFiredOnce(typ)
 	}
 }
 
