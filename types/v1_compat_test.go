@@ -5,6 +5,7 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -325,5 +326,42 @@ func TestJSONV1V2InteractionAndDomainModels(t *testing.T) {
 	bNonce, err := jsonv1.Marshal(msgV1)
 	if err != nil || !strings.Contains(string(bNonce), `"nonce":"98765432109876543"`) {
 		t.Fatalf("v1 Marshal integer nonce = (%s, %v)", bNonce, err)
+	}
+}
+
+func TestActivityPartySizeV1AndV2(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want []int
+	}{
+		{name: "empty", raw: `{"size":[]}`, want: []int{}},
+		{name: "single", raw: `{"size":[1]}`, want: []int{1}},
+		{name: "pair", raw: `{"size":[1,4]}`, want: []int{1, 4}},
+	}
+	for _, tc := range cases {
+		var p1, p2 ActivityParty
+		if err := jsonv1.Unmarshal([]byte(tc.raw), &p1); err != nil {
+			t.Fatalf("%s jsonv1.Unmarshal: %v", tc.name, err)
+		}
+		if err := jsonv2.Unmarshal([]byte(tc.raw), &p2); err != nil {
+			t.Fatalf("%s jsonv2.Unmarshal: %v", tc.name, err)
+		}
+		if !slices.Equal(p1.Size, tc.want) || !slices.Equal(p2.Size, tc.want) {
+			t.Fatalf("%s size mismatch: v1=%v v2=%v want=%v", tc.name, p1.Size, p2.Size, tc.want)
+		}
+	}
+
+	orig := ActivityParty{ID: option.Some("party-1"), Size: []int{1, 4}}
+	b1, err := jsonv1.Marshal(orig)
+	if err != nil {
+		t.Fatalf("jsonv1.Marshal: %v", err)
+	}
+	b2, err := jsonv2.Marshal(orig)
+	if err != nil {
+		t.Fatalf("jsonv2.Marshal: %v", err)
+	}
+	if string(b1) != string(b2) {
+		t.Fatalf("party marshal mismatch: v1=%s v2=%s", b1, b2)
 	}
 }

@@ -57,7 +57,7 @@ type ActivityEmoji struct {
 // ActivityParty describes the party capacity and membership for a Rich Presence activity.
 type ActivityParty struct {
 	ID   option.Optional[string] `json:"id,omitzero"`
-	Size [2]int                  `json:"size,omitzero"`
+	Size []int                   `json:"size,omitzero"`
 }
 
 // ActivityAssets holds image asset keys and hover tooltips for a Rich Presence activity.

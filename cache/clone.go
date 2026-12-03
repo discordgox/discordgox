@@ -473,6 +473,9 @@ func ClonePresence(p types.PresenceUpdateData) types.PresenceUpdateData {
 			a.Timestamps = clonePtr(a.Timestamps)
 			a.Emoji = clonePtr(a.Emoji)
 			a.Party = clonePtr(a.Party)
+			if a.Party != nil {
+				a.Party.Size = slices.Clone(a.Party.Size)
+			}
 			a.Assets = clonePtr(a.Assets)
 			a.Secrets = clonePtr(a.Secrets)
 			a.Buttons = slices.Clone(a.Buttons)
