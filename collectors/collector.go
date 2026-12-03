@@ -97,6 +97,11 @@ func New[T any](ctx context.Context, opts Options[T], subscribe SubscribeFunc[T]
 		abortCh:     make(chan struct{}),
 	}
 
+	if ctx.Err() != nil {
+		c.finish(EndReasonContext, true)
+		return c
+	}
+
 	if subscribe != nil {
 		unsub := subscribe(c.Push)
 		if unsub != nil {
@@ -110,11 +115,6 @@ func New[T any](ctx context.Context, opts Options[T], subscribe SubscribeFunc[T]
 				unsub()
 			}
 		}
-	}
-
-	if ctx.Err() != nil {
-		c.finish(EndReasonContext, true)
-		return c
 	}
 
 	if ctx.Done() != nil || opts.Timeout > 0 || opts.IdleTimeout > 0 {
@@ -300,6 +300,8 @@ func (c *Collector[T]) pumpEvents() {
 				continue
 			case <-c.abortCh:
 				return
+			case <-c.ctx.Done():
+				return
 			}
 		}
 		stopped := c.stopped
@@ -314,6 +316,8 @@ func (c *Collector[T]) pumpEvents() {
 		case <-ch:
 		case <-c.doneCh:
 		case <-c.abortCh:
+			return
+		case <-c.ctx.Done():
 			return
 		}
 	}
