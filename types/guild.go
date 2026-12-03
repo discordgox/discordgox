@@ -75,6 +75,13 @@ const (
 )
 
 // RoleTags contains metadata about special guild roles.
+//
+// Note on Discord API v10 null-presence booleans: Discord encodes
+// PremiumSubscriber ("premium_subscriber": null), AvailableForPurchase
+// ("available_for_purchase": null), and GuildConnections
+// ("guild_connections": null) as JSON null when true and omits them when false.
+// Prefer IsPremiumSubscriber, IsAvailableForPurchase, and IsGuildConnections
+// over ValueOr(false), which treats null as false.
 type RoleTags struct {
 	BotID                 option.Optional[snowflake.ID] `json:"bot_id,omitzero"`
 	IntegrationID         option.Optional[snowflake.ID] `json:"integration_id,omitzero"`
@@ -82,6 +89,35 @@ type RoleTags struct {
 	SubscriptionListingID option.Optional[snowflake.ID] `json:"subscription_listing_id,omitzero"`
 	AvailableForPurchase  option.Nullable[bool]         `json:"available_for_purchase,omitzero"`
 	GuildConnections      option.Nullable[bool]         `json:"guild_connections,omitzero"`
+}
+
+func roleTagPresent(f option.Nullable[bool]) bool {
+	if f.IsUndefined() {
+		return false
+	}
+	if f.IsNull() {
+		return true
+	}
+	v, _ := f.Get()
+	return v
+}
+
+// IsPremiumSubscriber reports whether this role is the guild's Booster role
+// (handling Discord's `"premium_subscriber": null` presence encoding).
+func (t *RoleTags) IsPremiumSubscriber() bool {
+	return t != nil && roleTagPresent(t.PremiumSubscriber)
+}
+
+// IsAvailableForPurchase reports whether this role can be purchased
+// (handling Discord's `"available_for_purchase": null` presence encoding).
+func (t *RoleTags) IsAvailableForPurchase() bool {
+	return t != nil && roleTagPresent(t.AvailableForPurchase)
+}
+
+// IsGuildConnections reports whether this role is a linked-role connection role
+// (handling Discord's `"guild_connections": null` presence encoding).
+func (t *RoleTags) IsGuildConnections() bool {
+	return t != nil && roleTagPresent(t.GuildConnections)
 }
 
 // RoleData represents a Discord Guild Role object (API v10).

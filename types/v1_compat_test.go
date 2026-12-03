@@ -365,3 +365,99 @@ func TestActivityPartySizeV1AndV2(t *testing.T) {
 		t.Fatalf("party marshal mismatch: v1=%s v2=%s", b1, b2)
 	}
 }
+
+func TestInteractionDataEntitlementsAndAttachmentSizeLimitV1AndV2(t *testing.T) {
+	in := InteractionData{
+		ID:            1,
+		ApplicationID: 2,
+		Type:          InteractionTypeApplicationCommand,
+		Token:         "tok",
+		Version:       1,
+		Entitlements: []EntitlementData{
+			{
+				ID:            10,
+				SKUID:         20,
+				ApplicationID: 2,
+				Type:          EntitlementTypePurchase,
+			},
+		},
+		AttachmentSizeLimit: option.Some(25 << 20),
+	}
+
+	b1, err := jsonv1.Marshal(in)
+	if err != nil {
+		t.Fatalf("jsonv1.Marshal InteractionData: %v", err)
+	}
+	b2, err := jsonv2.Marshal(in)
+	if err != nil {
+		t.Fatalf("jsonv2.Marshal InteractionData: %v", err)
+	}
+
+	var out1, out2 InteractionData
+	if err := jsonv1.Unmarshal(b1, &out1); err != nil {
+		t.Fatalf("jsonv1.Unmarshal InteractionData: %v", err)
+	}
+	if err := jsonv2.Unmarshal(b2, &out2); err != nil {
+		t.Fatalf("jsonv2.Unmarshal InteractionData: %v", err)
+	}
+	if len(out1.Entitlements) != 1 || out1.Entitlements[0].ID != 10 || out1.AttachmentSizeLimit.ValueOr(0) != 25<<20 {
+		t.Fatalf("jsonv1 InteractionData mismatch: %+v", out1)
+	}
+	if len(out2.Entitlements) != 1 || out2.Entitlements[0].ID != 10 || out2.AttachmentSizeLimit.ValueOr(0) != 25<<20 {
+		t.Fatalf("jsonv2 InteractionData mismatch: %+v", out2)
+	}
+
+	// Verify omitzero omits Entitlements and AttachmentSizeLimit when unset.
+	minimal := InteractionData{ID: 1, ApplicationID: 2, Type: InteractionTypePing, Token: "t", Version: 1}
+	mb, err := jsonv2.Marshal(minimal)
+	if err != nil {
+		t.Fatalf("jsonv2.Marshal minimal: %v", err)
+	}
+	if strings.Contains(string(mb), "entitlements") || strings.Contains(string(mb), "attachment_size_limit") {
+		t.Fatalf("expected unset fields omitted via omitzero, got %s", mb)
+	}
+}
+
+func TestRoleTagsPresenceHelpersAndJSONV1AndV2(t *testing.T) {
+	var nilTags *RoleTags
+	if nilTags.IsPremiumSubscriber() || nilTags.IsAvailableForPurchase() || nilTags.IsGuildConnections() {
+		t.Fatal("nil *RoleTags helpers must return false")
+	}
+
+	empty := RoleTags{}
+	if empty.IsPremiumSubscriber() || empty.IsAvailableForPurchase() || empty.IsGuildConnections() {
+		t.Fatal("empty RoleTags helpers must return false")
+	}
+
+	explicitFalse := RoleTags{
+		PremiumSubscriber:    option.Value(false),
+		AvailableForPurchase: option.Value(false),
+		GuildConnections:     option.Value(false),
+	}
+	if explicitFalse.IsPremiumSubscriber() || explicitFalse.IsAvailableForPurchase() || explicitFalse.IsGuildConnections() {
+		t.Fatal("explicit Value(false) RoleTags helpers must return false")
+	}
+
+	explicitTrue := RoleTags{
+		PremiumSubscriber:    option.Value(true),
+		AvailableForPurchase: option.Value(true),
+		GuildConnections:     option.Value(true),
+	}
+	if !explicitTrue.IsPremiumSubscriber() || !explicitTrue.IsAvailableForPurchase() || !explicitTrue.IsGuildConnections() {
+		t.Fatal("explicit Value(true) RoleTags helpers must return true")
+	}
+
+	raw := []byte(`{"premium_subscriber":null,"available_for_purchase":null,"guild_connections":null}`)
+	var t1, t2 RoleTags
+	if err := jsonv1.Unmarshal(raw, &t1); err != nil {
+		t.Fatalf("jsonv1.Unmarshal RoleTags: %v", err)
+	}
+	if err := jsonv2.Unmarshal(raw, &t2); err != nil {
+		t.Fatalf("jsonv2.Unmarshal RoleTags: %v", err)
+	}
+	for name, tags := range map[string]*RoleTags{"v1": &t1, "v2": &t2} {
+		if !tags.IsPremiumSubscriber() || !tags.IsAvailableForPurchase() || !tags.IsGuildConnections() {
+			t.Fatalf("%s null-presence RoleTags helpers returned false: %+v", name, tags)
+		}
+	}
+}
