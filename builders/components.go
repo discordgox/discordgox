@@ -283,10 +283,8 @@ func (s *SelectMenuBuilder) Validate() error {
 	if maxV, ok := s.data.MaxValues.Unwrap(); ok && (maxV < 1 || maxV > 25) {
 		errs = append(errs, ValidationError{Builder: "SelectMenu", Field: "max_values", Message: "must be between 1 and 25"})
 	}
-	if minV, okMin := s.data.MinValues.Unwrap(); okMin {
-		if maxV, okMax := s.data.MaxValues.Unwrap(); okMax && minV > maxV {
-			errs = append(errs, ValidationError{Builder: "SelectMenu", Field: "min_values", Message: "min_values cannot exceed max_values"})
-		}
+	if minV, okMin := s.data.MinValues.Unwrap(); okMin && minV > effectiveMaxValues(s.data.MaxValues) {
+		errs = append(errs, ValidationError{Builder: "SelectMenu", Field: "min_values", Message: "min_values cannot exceed max_values"})
 	}
 
 	if s.data.ComponentType() == types.ComponentTypeStringSelect {
@@ -560,10 +558,38 @@ func (l *LabelBuilder) Validate() error {
 	}
 	if l.component == nil {
 		errs = append(errs, ValidationError{Builder: "Label", Field: "component", Message: "child component is required"})
-	} else if err := l.component.Validate(); err != nil {
-		errs = append(errs, ValidationError{Builder: "Label", Field: "component", Message: err.Error()})
+	} else {
+		child := l.component.ToAnyComponent()
+		if child.Value == nil || !isAllowedLabelChild(child.Value.ComponentType()) {
+			errs = append(errs, ValidationError{Builder: "Label", Field: "component", Message: "label child must be a TextInput, SelectMenu, or FileUpload component"})
+		}
+		if err := l.component.Validate(); err != nil {
+			errs = append(errs, ValidationError{Builder: "Label", Field: "component", Message: err.Error()})
+		}
 	}
 	return errs.asErr()
+}
+
+func effectiveMaxValues(maxOpt option.Optional[int]) int {
+	if maxV, ok := maxOpt.Unwrap(); ok {
+		return maxV
+	}
+	return 1
+}
+
+func isAllowedLabelChild(t types.ComponentType) bool {
+	switch t {
+	case types.ComponentTypeTextInput,
+		types.ComponentTypeStringSelect,
+		types.ComponentTypeUserSelect,
+		types.ComponentTypeRoleSelect,
+		types.ComponentTypeMentionableSelect,
+		types.ComponentTypeChannelSelect,
+		types.ComponentTypeFileUpload:
+		return true
+	default:
+		return false
+	}
 }
 
 // ToAnyComponent returns a types.AnyComponent wrapping the label without validating.
@@ -634,10 +660,8 @@ func (f *FileUploadBuilder) Validate() error {
 	if maxV, ok := f.data.MaxValues.Unwrap(); ok && (maxV < 1 || maxV > 10) {
 		errs = append(errs, ValidationError{Builder: "FileUpload", Field: "max_values", Message: "must be between 1 and 10"})
 	}
-	if minV, okMin := f.data.MinValues.Unwrap(); okMin {
-		if maxV, okMax := f.data.MaxValues.Unwrap(); okMax && minV > maxV {
-			errs = append(errs, ValidationError{Builder: "FileUpload", Field: "min_values", Message: "min_values cannot exceed max_values"})
-		}
+	if minV, okMin := f.data.MinValues.Unwrap(); okMin && minV > effectiveMaxValues(f.data.MaxValues) {
+		errs = append(errs, ValidationError{Builder: "FileUpload", Field: "min_values", Message: "min_values cannot exceed max_values"})
 	}
 	return errs.asErr()
 }
