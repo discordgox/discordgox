@@ -95,3 +95,31 @@ func TestIntentsAndFlags(t *testing.T) {
 		t.Fatal("MessageFlags Remove failed")
 	}
 }
+
+func TestPermissionsUnknownBits(t *testing.T) {
+	const (
+		unknownReserved Permissions = 1 << 47
+		unknownFuture   Permissions = 1 << 53
+	)
+
+	have := PermissionSendMessages
+	required := PermissionSendMessages | PermissionManageMessages | unknownReserved | unknownFuture
+	missing := have.Missing(required)
+	wantMissing := []Permissions{PermissionManageMessages, unknownReserved, unknownFuture}
+	if !slices.Equal(missing, wantMissing) {
+		t.Fatalf("Missing with unknown bits = %v, want %v", missing, wantMissing)
+	}
+
+	if got := (PermissionSendMessages | unknownFuture).Missing(unknownFuture); got != nil {
+		t.Fatalf("Missing when unknown bit is present = %v, want nil", got)
+	}
+	if got := PermissionAdministrator.Missing(unknownFuture); got != nil {
+		t.Fatalf("Admin Missing unknown bit = %v, want nil", got)
+	}
+
+	names := (PermissionSendMessages | unknownReserved | unknownFuture).Names()
+	wantNames := []string{"SendMessages", "0x800000000000", "0x20000000000000"}
+	if !slices.Equal(names, wantNames) {
+		t.Fatalf("Names with unknown bits = %v, want %v", names, wantNames)
+	}
+}

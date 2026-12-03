@@ -512,6 +512,26 @@ func TestTask3SmartSyncMiddlewaresAndRequestOptions(t *testing.T) {
 		t.Fatalf("expected ErrMissingPermissions for DM, got %v", err)
 	}
 
+	// Unknown/future permission bit rejected when missing, allowed when held
+	const futurePerm = bitfield.Permissions(1 << 53)
+	ur := NewRouter(c)
+	ur.Use(RequirePermissionsMiddleware(futurePerm))
+	ur.Slash("future", func(*InteractionContext) error { return nil })
+	if _, err := ur.Dispatch(ctx, &Interaction{Client: c, Data: types.InteractionData{
+		ID: 40, Type: types.InteractionTypeApplicationCommand,
+		Member: &types.MemberData{Permissions: option.Some(bitfield.PermissionSendMessages), User: &types.UserData{ID: 301}},
+		Data:   &types.InteractionPayloadData{Name: "future"},
+	}}); !errors.Is(err, ErrMissingPermissions) || !strings.Contains(err.Error(), "0x20000000000000") {
+		t.Fatalf("expected ErrMissingPermissions with 0x20000000000000 for unknown bit, got %v", err)
+	}
+	if ok, err := ur.Dispatch(ctx, &Interaction{Client: c, Data: types.InteractionData{
+		ID: 41, Type: types.InteractionTypeApplicationCommand,
+		Member: &types.MemberData{Permissions: option.Some(futurePerm), User: &types.UserData{ID: 301}},
+		Data:   &types.InteractionPayloadData{Name: "future"},
+	}}); !ok || err != nil {
+		t.Fatalf("expected unknown bit allow when present, ok=%v err=%v", ok, err)
+	}
+
 	// CooldownMiddleware + lazy pruning (>1024 entries)
 	cdRouter := NewRouter(c)
 	cdRouter.Use(CooldownMiddleware(50 * time.Millisecond))
@@ -1102,6 +1122,27 @@ func TestPhase2ExtHardeningAndHooks(t *testing.T) {
 	}
 	if perms.HasRaw(bitfield.PermissionSendMessages) {
 		t.Fatalf("thread should inherit parent SendMessages deny, got %v", perms)
+	}
+
+	// Thread with SendMessages denied but SendMessagesInThreads allowed keeps EmbedLinks/AttachFiles.
+	_ = c.State.Guilds.Set(ctx, guildID, types.GuildData{
+		ID: guildID,
+		Roles: []types.RoleData{
+			{
+				ID: guildID,
+				Permissions: bitfield.PermissionViewChannel |
+					bitfield.PermissionSendMessagesInThreads |
+					bitfield.PermissionEmbedLinks |
+					bitfield.PermissionAttachFiles,
+			},
+		},
+	})
+	threadPerms, err := thread.PermissionsForMember(ctx, member)
+	if err != nil {
+		t.Fatalf("PermissionsForMember(thread with SendMessagesInThreads): %v", err)
+	}
+	if !threadPerms.HasRaw(bitfield.PermissionEmbedLinks | bitfield.PermissionAttachFiles) {
+		t.Fatalf("thread should preserve EmbedLinks and AttachFiles when SendMessagesInThreads is allowed, got %v", threadPerms.Names())
 	}
 
 	// 4. Client.Start returns cleanly when Close() is called externally.

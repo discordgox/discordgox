@@ -727,15 +727,26 @@ func (ch *Channel) PermissionsForMember(ctx context.Context, member *Member) (Pe
 	if t, ok := member.Data.CommunicationDisabledUntil.Get(); ok {
 		disabledUntil = &t
 	}
+	memberInput := permissions.MemberInput{
+		UserID:                     member.UserID(),
+		RoleIDs:                    member.Data.Roles,
+		CommunicationDisabledUntil: disabledUntil,
+	}
+	if ch.IsThread() {
+		return permissions.ComputeThreadPermissions(
+			gid,
+			g.OwnerID,
+			roleInputs,
+			memberInput,
+			ovInputs,
+			time.Now(),
+		), nil
+	}
 	return permissions.ComputeChannelPermissions(
 		gid,
 		g.OwnerID,
 		roleInputs,
-		permissions.MemberInput{
-			UserID:                     member.UserID(),
-			RoleIDs:                    member.Data.Roles,
-			CommunicationDisabledUntil: disabledUntil,
-		},
+		memberInput,
 		ovInputs,
 		time.Now(),
 	), nil

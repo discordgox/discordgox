@@ -126,6 +126,31 @@ func ComputeChannelPermissions(
 	overwrites []OverwriteInput,
 	now time.Time,
 ) bitfield.Permissions {
+	return computeChannelPermissions(guildID, ownerID, guildRoles, member, overwrites, now, false)
+}
+
+// ComputeThreadPermissions calculates a member's effective permissions in a Discord
+// thread channel using the parent channel's overwrites, evaluating
+// PermissionSendMessagesInThreads rather than PermissionSendMessages when preserving
+// send-dependent permissions (EmbedLinks, AttachFiles, MentionEveryone, SendTTSMessages).
+func ComputeThreadPermissions(
+	guildID, ownerID snowflake.ID,
+	guildRoles []RoleInput,
+	member MemberInput,
+	overwrites []OverwriteInput,
+	now time.Time,
+) bitfield.Permissions {
+	return computeChannelPermissions(guildID, ownerID, guildRoles, member, overwrites, now, true)
+}
+
+func computeChannelPermissions(
+	guildID, ownerID snowflake.ID,
+	guildRoles []RoleInput,
+	member MemberInput,
+	overwrites []OverwriteInput,
+	now time.Time,
+	isThread bool,
+) bitfield.Permissions {
 	if member.UserID != 0 && member.UserID == ownerID {
 		return bitfield.PermissionsAll
 	}
@@ -176,7 +201,11 @@ func ComputeChannelPermissions(
 	if !perms.HasRaw(bitfield.PermissionViewChannel) {
 		return 0
 	}
-	if !perms.HasRaw(bitfield.PermissionSendMessages) {
+	sendPerm := bitfield.PermissionSendMessages
+	if isThread {
+		sendPerm = bitfield.PermissionSendMessagesInThreads
+	}
+	if !perms.HasRaw(sendPerm) {
 		perms &^= implicitSendDependentPermissions
 	}
 	if !perms.HasRaw(bitfield.PermissionConnect) {
