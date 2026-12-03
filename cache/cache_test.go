@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/discordgox/discordgox/metrics"
 	"github.com/discordgox/discordgox/option"
 	"github.com/discordgox/discordgox/snowflake"
 	"github.com/discordgox/discordgox/types"
@@ -790,5 +791,226 @@ func TestGuildCreateReconcilesDeletedRolesAndEmojis(t *testing.T) {
 	}
 	if _, ok, _ := sc.Emojis.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 20}); ok {
 		t.Fatal("expected offline-deleted emoji 20 to be removed on second GUILD_CREATE")
+	}
+}
+
+func TestGuildDeleteWithNoopChannelsSweepsMessages(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultConfig()
+	cfg.Channels.Policy.Disabled = true
+	sc := NewStateCache(cfg)
+
+	if err := sc.ApplyGatewayEvent(ctx, "MESSAGE_CREATE", jsontext.Value(`{
+		"id": "101", "channel_id": "201", "guild_id": "10",
+		"author": {"id": "1", "username": "u"}, "content": "hi", "timestamp": "2026-01-01T00:00:00Z"
+	}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.ApplyGatewayEvent(ctx, "MESSAGE_CREATE", jsontext.Value(`{
+		"id": "102", "channel_id": "202", "guild_id": "20",
+		"author": {"id": "1", "username": "u"}, "content": "keep", "timestamp": "2026-01-01T00:00:00Z"
+	}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sc.ApplyGatewayEvent(ctx, "GUILD_DELETE", jsontext.Value(`{"id": "10"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := sc.Messages.Get(ctx, CompositeKey{ScopeID: 201, EntityID: 101}); ok {
+		t.Fatal("expected guild 10 message to be swept even when Channels uses NoopStore")
+	}
+	if _, ok, _ := sc.Messages.Get(ctx, CompositeKey{ScopeID: 202, EntityID: 102}); !ok {
+		t.Fatal("expected guild 20 message to remain cached")
+	}
+}
+
+func TestGuildCreateReconcilesAllGuildCollectionsAndPreservesPartial(t *testing.T) {
+	ctx := context.Background()
+	sc := NewStateCache(DefaultConfig())
+
+	firstCreate := jsontext.Value(`{
+		"id": "10",
+		"name": "Go Guild",
+		"owner_id": "1",
+		"channels": [
+			{"id": "100", "type": 0, "name": "general"},
+			{"id": "101", "type": 0, "name": "deleted-ch"}
+		],
+		"threads": [
+			{"id": "200", "type": 11, "name": "keep-thread"},
+			{"id": "201", "type": 11, "name": "deleted-thread"}
+		],
+		"members": [
+			{"user": {"id": "300", "username": "offline-mem"}, "roles": []}
+		],
+		"presences": [
+			{"user": {"id": "300"}, "status": "online"}
+		],
+		"voice_states": [
+			{"user_id": "400", "channel_id": "100", "session_id": "vs1"},
+			{"user_id": "401", "channel_id": "101", "session_id": "vs2"}
+		],
+		"stage_instances": [
+			{"id": "500", "channel_id": "100", "topic": "keep"},
+			{"id": "501", "channel_id": "101", "topic": "stale"}
+		],
+		"guild_scheduled_events": [
+			{"id": "600", "name": "keep-ev"},
+			{"id": "601", "name": "stale-ev"}
+		],
+		"soundboard_sounds": [
+			{"sound_id": "700", "name": "keep-sb"},
+			{"sound_id": "701", "name": "stale-sb"}
+		]
+	}`)
+	if err := sc.ApplyGatewayEvent(ctx, "GUILD_CREATE", firstCreate); err != nil {
+		t.Fatal(err)
+	}
+
+	secondCreate := jsontext.Value(`{
+		"id": "10",
+		"name": "Go Guild",
+		"owner_id": "1",
+		"channels": [{"id": "100", "type": 0, "name": "general"}],
+		"threads": [{"id": "200", "type": 11, "name": "keep-thread"}],
+		"voice_states": [{"user_id": "400", "channel_id": "100", "session_id": "vs1"}],
+		"stage_instances": [{"id": "500", "channel_id": "100", "topic": "keep"}],
+		"guild_scheduled_events": [{"id": "600", "name": "keep-ev"}],
+		"soundboard_sounds": [{"sound_id": "700", "name": "keep-sb"}]
+	}`)
+	if err := sc.ApplyGatewayEvent(ctx, "GUILD_CREATE", secondCreate); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []snowflake.ID{100, 200} {
+		if _, ok, _ := sc.Channels.Get(ctx, id); !ok {
+			t.Fatalf("expected channel/thread %d to remain cached", id)
+		}
+	}
+	for _, id := range []snowflake.ID{101, 201} {
+		if _, ok, _ := sc.Channels.Get(ctx, id); ok {
+			t.Fatalf("expected stale channel/thread %d to be reconciled out", id)
+		}
+	}
+	if _, ok, _ := sc.VoiceStates.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 400}); !ok {
+		t.Fatal("expected voice state 400 to remain")
+	}
+	if _, ok, _ := sc.VoiceStates.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 401}); ok {
+		t.Fatal("expected stale voice state 401 to be removed")
+	}
+	if _, ok, _ := sc.StageInstances.Get(ctx, 100); !ok {
+		t.Fatal("expected stage instance 100 to remain")
+	}
+	if _, ok, _ := sc.StageInstances.Get(ctx, 101); ok {
+		t.Fatal("expected stale stage instance 101 to be removed")
+	}
+	if _, ok, _ := sc.ScheduledEvents.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 600}); !ok {
+		t.Fatal("expected scheduled event 600 to remain")
+	}
+	if _, ok, _ := sc.ScheduledEvents.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 601}); ok {
+		t.Fatal("expected stale scheduled event 601 to be removed")
+	}
+	if _, ok, _ := sc.SoundboardSounds.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 700}); !ok {
+		t.Fatal("expected soundboard sound 700 to remain")
+	}
+	if _, ok, _ := sc.SoundboardSounds.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 701}); ok {
+		t.Fatal("expected stale soundboard sound 701 to be removed")
+	}
+	// Partial collections (Members and Presences) must still be preserved.
+	if _, ok, _ := sc.Members.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 300}); !ok {
+		t.Fatal("expected partial member 300 to be preserved across GUILD_CREATE")
+	}
+	if _, ok, _ := sc.Presences.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 300}); !ok {
+		t.Fatal("expected partial presence 300 to be preserved across GUILD_CREATE")
+	}
+}
+
+func TestScopeIndexedStoreSingleMissMetricOnExpiredKey(t *testing.T) {
+	ctx := t.Context()
+	var misses atomic.Int32
+	rec := &metrics.Funcs{
+		CacheAccess: func(entity string, hit bool) {
+			if entity == "roles" && !hit {
+				misses.Add(1)
+			}
+		},
+	}
+
+	inner := NewMemoryStore(Policy[CompositeKey, types.RoleData]{
+		EntityName: "roles",
+		TTL:        15 * time.Millisecond,
+		Metrics:    rec,
+	})
+	idx := newScopeIndexedStore(inner, compositeScope[types.RoleData])
+	inner.SetEvictHook(func(k CompositeKey) { idx.removeKey(k) })
+
+	k := CompositeKey{ScopeID: 10, EntityID: 1}
+	if err := idx.Set(ctx, k, types.RoleData{ID: 1, Name: "role"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	vals, err := idx.GetByScope(ctx, 10)
+	if err != nil {
+		t.Fatalf("GetByScope error: %v", err)
+	}
+	if len(vals) != 0 {
+		t.Fatalf("expected 0 live roles after TTL expiration, got %d", len(vals))
+	}
+	if got := misses.Load(); got != 1 {
+		t.Fatalf("miss metric count = %d, want 1 (must not double-count on stale prune)", got)
+	}
+
+	// Second GetByScope sees empty scope index and incurs 0 misses.
+	if vals2, err := idx.GetByScope(ctx, 10); err != nil || len(vals2) != 0 {
+		t.Fatalf("second GetByScope = (%v, %v), want empty", vals2, err)
+	}
+	if got := misses.Load(); got != 1 {
+		t.Fatalf("miss metric count after second GetByScope = %d, want 1", got)
+	}
+}
+
+func TestScopeIndexedStoreConcurrentSetDeleteGetByScopeRace(t *testing.T) {
+	ctx := t.Context()
+	inner := NewMemoryStore(Policy[CompositeKey, types.RoleData]{
+		EntityName: "roles",
+		MaxSize:    16,
+	})
+	idx := newScopeIndexedStore(inner, compositeScope[types.RoleData])
+	inner.SetEvictHook(func(k CompositeKey) { idx.removeKey(k) })
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 80 {
+				key := CompositeKey{ScopeID: snowflake.ID(10 + (i % 3)), EntityID: snowflake.ID(100 + (id+i)%6)}
+				switch i % 3 {
+				case 0:
+					_ = idx.Set(ctx, key, types.RoleData{ID: key.EntityID, Name: "r"})
+				case 1:
+					_ = idx.Delete(ctx, key)
+				default:
+					_, _ = idx.GetByScope(ctx, key.ScopeID)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Every key remaining in any scope snapshot must currently exist in inner or clean cleanly.
+	for _, scopeID := range []snowflake.ID{10, 11, 12} {
+		vals, err := idx.GetByScope(ctx, scopeID)
+		if err != nil {
+			t.Fatalf("GetByScope(%d): %v", scopeID, err)
+		}
+		if _, err := idx.DeleteByScope(ctx, scopeID); err != nil {
+			t.Fatalf("DeleteByScope(%d): %v", scopeID, err)
+		}
+		after, err := idx.GetByScope(ctx, scopeID)
+		if err != nil || len(after) != 0 {
+			t.Fatalf("expected empty scope %d after DeleteByScope (had %d vals), got len=%d err=%v", scopeID, len(vals), len(after), err)
+		}
 	}
 }

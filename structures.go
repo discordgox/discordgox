@@ -205,9 +205,7 @@ func (g *Guild) Edit(ctx context.Context, params rest.ModifyGuildParams, opts ..
 	if err != nil {
 		return nil, err
 	}
-	if g.Client.State != nil {
-		_ = g.Client.State.Guilds.Set(ctx, data.ID, *data)
-	}
+	g.Client.cacheRESTGuild(ctx, *data)
 	return g.Client.wrapGuild(*data, false), nil
 }
 
@@ -564,7 +562,9 @@ func (ch *Channel) Guild(ctx context.Context) (*Guild, error) {
 	if !ok || gid == 0 {
 		return nil, ErrNotGuildChannel
 	}
-	if g, ok := ch.Client.Guilds.Cache(gid); ok {
+	if g, ok, err := ch.Client.Guilds.CacheCtx(ctx, gid); err != nil {
+		return nil, err
+	} else if ok {
 		return g, nil
 	}
 	return ch.Client.Guilds.Fetch(ctx, gid)
@@ -879,7 +879,9 @@ func (m *Message) Member() *Member {
 
 // Channel returns the cached channel if present, or fetches it from REST.
 func (m *Message) Channel(ctx context.Context) (*Channel, error) {
-	if ch, ok := m.Client.Channels.Cache(m.Data.ChannelID); ok {
+	if ch, ok, err := m.Client.Channels.CacheCtx(ctx, m.Data.ChannelID); err != nil {
+		return nil, err
+	} else if ok {
 		return ch, nil
 	}
 	return m.Client.Channels.Fetch(ctx, m.Data.ChannelID)
@@ -891,7 +893,9 @@ func (m *Message) Guild(ctx context.Context) (*Guild, error) {
 	if !ok || gid == 0 {
 		return nil, ErrNotGuildChannel
 	}
-	if g, ok := m.Client.Guilds.Cache(gid); ok {
+	if g, ok, err := m.Client.Guilds.CacheCtx(ctx, gid); err != nil {
+		return nil, err
+	} else if ok {
 		return g, nil
 	}
 	return m.Client.Guilds.Fetch(ctx, gid)

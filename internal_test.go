@@ -1225,3 +1225,120 @@ func TestFollowUpBuilderDoesNotMutateMessageBuilder(t *testing.T) {
 		t.Fatalf("expected ephemeral flag in followup payload, got %v", bodies)
 	}
 }
+
+func TestFetchWithCountsAndGuildEditNormalizeCachedGuild(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v10/guilds/500":
+			_, _ = w.Write([]byte(`{
+				"id":"500","name":"Fetched","owner_id":"1",
+				"roles":[{"id":"501","name":"Mod"}],
+				"emojis":[{"id":"502","name":"gem"}]
+			}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v10/guilds/500":
+			_, _ = w.Write([]byte(`{
+				"id":"500","name":"Edited","owner_id":"1",
+				"roles":[{"id":"503","name":"Admin"}],
+				"emojis":[{"id":"504","name":"spark"}]
+			}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New("Bot tok", WithRESTOptions(rest.WithBaseURL(srv.URL+"/api")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+
+	g, err := c.Guilds.FetchWithCounts(ctx, 500, true)
+	if err != nil {
+		t.Fatalf("FetchWithCounts: %v", err)
+	}
+	if len(g.Data.Roles) != 1 || len(g.Data.Emojis) != 1 {
+		t.Fatalf("FetchWithCounts snapshot lost Roles/Emojis: %+v", g.Data)
+	}
+	cachedGuild, ok, _ := c.State.Guilds.Get(ctx, 500)
+	if !ok || cachedGuild.Roles != nil || cachedGuild.Emojis != nil {
+		t.Fatalf("FetchWithCounts did not normalize State.Guilds: ok=%v roles=%v emojis=%v", ok, cachedGuild.Roles, cachedGuild.Emojis)
+	}
+	if _, ok, _ := c.State.Roles.Get(ctx, cache.CompositeKey{ScopeID: 500, EntityID: 501}); !ok {
+		t.Fatal("expected role 501 cached after FetchWithCounts")
+	}
+	if _, ok, _ := c.State.Emojis.Get(ctx, cache.CompositeKey{ScopeID: 500, EntityID: 502}); !ok {
+		t.Fatal("expected emoji 502 cached after FetchWithCounts")
+	}
+
+	edited, err := g.Edit(ctx, rest.ModifyGuildParams{Name: option.Some("Edited")})
+	if err != nil {
+		t.Fatalf("Guild.Edit: %v", err)
+	}
+	if edited.Data.Name != "Edited" || len(edited.Data.Roles) != 1 {
+		t.Fatalf("Guild.Edit snapshot mismatch: %+v", edited.Data)
+	}
+	cachedEdited, ok, _ := c.State.Guilds.Get(ctx, 500)
+	if !ok || cachedEdited.Name != "Edited" || cachedEdited.Roles != nil || cachedEdited.Emojis != nil {
+		t.Fatalf("Guild.Edit did not normalize State.Guilds: ok=%v %+v", ok, cachedEdited)
+	}
+	if _, ok, _ := c.State.Roles.Get(ctx, cache.CompositeKey{ScopeID: 500, EntityID: 503}); !ok {
+		t.Fatal("expected role 503 cached after Guild.Edit")
+	}
+	if _, ok, _ := c.State.Emojis.Get(ctx, cache.CompositeKey{ScopeID: 500, EntityID: 504}); !ok {
+		t.Fatal("expected emoji 504 cached after Guild.Edit")
+	}
+}
+
+func TestChannelGuildAndMessageLookupPropagateCtx(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	c, err := New("Bot tok", WithRESTOptions(rest.WithBaseURL(srv.URL+"/api")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	_ = c.State.Guilds.Set(ctx, 10, types.GuildData{ID: 10, Name: "CachedGuild"})
+	_ = c.State.Channels.Set(ctx, 20, types.ChannelData{ID: 20, GuildID: option.Some(Snowflake(10)), Name: option.Value("general")})
+
+	ch := c.wrapChannel(types.ChannelData{ID: 20, GuildID: option.Some(Snowflake(10))}, false)
+	msg := c.wrapMessage(types.MessageData{ID: 30, ChannelID: 20, GuildID: option.Some(Snowflake(10))}, false)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	if _, err := ch.Guild(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Channel.Guild(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := msg.Channel(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Message.Channel(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := msg.Guild(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Message.Guild(canceled) = %v, want context.Canceled", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("canceled ctx lookups hit REST %d times, want 0", hits.Load())
+	}
+
+	g, err := ch.Guild(ctx)
+	if err != nil || g.Data.Name != "CachedGuild" {
+		t.Fatalf("Channel.Guild(ctx) = (%+v, %v)", g, err)
+	}
+	mc, err := msg.Channel(ctx)
+	if err != nil || mc.Data.Name.ValueOr("") != "general" {
+		t.Fatalf("Message.Channel(ctx) = (%+v, %v)", mc, err)
+	}
+	mg, err := msg.Guild(ctx)
+	if err != nil || mg.Data.Name != "CachedGuild" {
+		t.Fatalf("Message.Guild(ctx) = (%+v, %v)", mg, err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("cached lookups hit REST %d times, want 0", hits.Load())
+	}
+}
