@@ -12,6 +12,7 @@ Runnable programs covering the main packages in `github.com/discordgox/discordgo
 | [webhook_interactions](webhook_interactions/main.go) | HTTP-only Ed25519 interactions server via `Client.WebhookHandler` | `DISCORD_PUBLIC_KEY`, `DISCORD_TOKEN` (optional), `DISCORD_APP_ID` (optional), `ADDR` (optional) |
 | [cache_and_submanagers](cache_and_submanagers/main.go) | `WithSafeClones`, cache `Sweeper`, `metrics.Funcs`, presence, live sub-managers, `Before`/`After` snapshots | `DISCORD_TOKEN` |
 | [sharding](sharding/main.go) | Multi-shard Gateway setup, `zstd-stream` compression, `SessionStore`, ordered channel workers, `CloseResumable` | `DISCORD_TOKEN`, `SHARD_COUNT` (optional), `SHARD_IDS` (optional) |
+| [oauth2](oauth2/main.go) | Discord OAuth2 login/callback `net/http` handlers, PKCE S256, `MemoryTokenStore`, single-flight `TokenFor`, `UserClient` | `DISCORD_CLIENT_ID`, `DISCORD_REDIRECT_URI`, `DISCORD_CLIENT_SECRET` (optional for PKCE) |
 
 ## Running an example
 
