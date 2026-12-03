@@ -227,10 +227,17 @@ func (p Permissions) Missing(required Permissions) []Permissions {
 		return nil
 	}
 	var missing []Permissions
+	var known Permissions
 	for _, entry := range permissionTable {
+		known |= entry.bit
 		if (required&entry.bit) != 0 && (p&entry.bit) == 0 {
 			missing = append(missing, entry.bit)
 		}
+	}
+	for rem := (required &^ p) &^ known; rem != 0; {
+		bit := rem & (^rem + 1)
+		missing = append(missing, bit)
+		rem &^= bit
 	}
 	return missing
 }
@@ -238,10 +245,17 @@ func (p Permissions) Missing(required Permissions) []Permissions {
 // Names returns a deterministically ordered list of permission names set in p.
 func (p Permissions) Names() []string {
 	var names []string
+	var known Permissions
 	for _, entry := range permissionTable {
+		known |= entry.bit
 		if (p & entry.bit) != 0 {
 			names = append(names, entry.name)
 		}
+	}
+	for rem := p &^ known; rem != 0; {
+		bit := rem & (^rem + 1)
+		names = append(names, fmt.Sprintf("0x%x", uint64(bit)))
+		rem &^= bit
 	}
 	return names
 }
