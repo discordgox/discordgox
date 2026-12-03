@@ -102,8 +102,12 @@ type ShardConfig struct {
 	Metrics            metrics.Recorder
 	// Handler is invoked for each DISPATCH frame. When HandlerQueueSize == 0 it runs inline
 	// on the shard reader goroutine and must return quickly to avoid delaying HeartbeatACKs.
-	Handler          DispatchHandler
-	HandlerQueueSize int // Optional bounded per-shard async dispatch buffer; 0 runs Handler inline.
+	Handler DispatchHandler
+	// HandlerQueueSize sets an optional bounded per-shard async dispatch buffer (0 runs
+	// Handler inline). When > 0, buffered dispatches run sequentially on a worker goroutine
+	// using context.WithoutCancel(parentCtx) so queued events drain before flushSession
+	// runs on disconnect or Close; handlers must not block indefinitely waiting on ctx.Done().
+	HandlerQueueSize int
 	LargeThreshold   int
 	InitialPresence  *types.GatewayPresenceUpdateData
 	DialOptions      *websocket.DialOptions
