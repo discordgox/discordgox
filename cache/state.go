@@ -343,7 +343,7 @@ func (s *StateCache) ApplyGatewayEvent(ctx context.Context, eventType string, da
 		_, _ = deleteByScope(ctx, s.StageInstances, ug.ID, func(_ snowflake.ID, st types.StageInstanceData, _ time.Time) bool { return st.GuildID == ug.ID })
 		_, chanDel := s.Channels.(ScopedDeleter)
 		_, msgDel := s.Messages.(ScopedDeleter)
-		if chanDel && msgDel {
+		if chanDel && !isNoopStore(s.Channels) && msgDel {
 			if guildChannels, err := s.GuildChannels(ctx, ug.ID); err == nil {
 				for _, ch := range guildChannels {
 					_, _ = deleteByScope(ctx, s.Messages, ch.ID, func(k CompositeKey, _ types.MessageData, _ time.Time) bool {
@@ -732,41 +732,166 @@ func (s *StateCache) upsertGuild(ctx context.Context, g types.GuildData, reconci
 			}
 		}
 	}
+	var incomingChannels map[snowflake.ID]struct{}
+	if reconcile {
+		incomingChannels = make(map[snowflake.ID]struct{}, len(channels)+len(threads))
+	}
 	for _, ch := range channels {
 		ch.GuildID = option.Some(g.ID)
+		if reconcile {
+			incomingChannels[ch.ID] = struct{}{}
+		}
 		_ = s.Channels.Set(ctx, ch.ID, ch)
 	}
 	for _, th := range threads {
 		th.GuildID = option.Some(g.ID)
+		if reconcile {
+			incomingChannels[th.ID] = struct{}{}
+		}
 		_ = s.Channels.Set(ctx, th.ID, th)
+	}
+	if reconcile {
+		if cachedChannels, err := s.GuildChannels(ctx, g.ID); err == nil {
+			for _, ch := range cachedChannels {
+				if _, keep := incomingChannels[ch.ID]; !keep {
+					_ = s.Channels.Delete(ctx, ch.ID)
+				}
+			}
+		}
 	}
 	for _, m := range members {
 		m.GuildID = g.ID
 		_ = s.upsertMember(ctx, m)
 	}
+	var incomingVoiceStates map[snowflake.ID]struct{}
+	if reconcile {
+		incomingVoiceStates = make(map[snowflake.ID]struct{}, len(voiceStates))
+	}
 	for _, vs := range voiceStates {
 		vs.GuildID = option.Some(g.ID)
 		if chID, ok := vs.ChannelID.Get(); ok && chID != 0 {
+			if reconcile {
+				incomingVoiceStates[vs.UserID] = struct{}{}
+			}
 			_ = s.VoiceStates.Set(ctx, CompositeKey{ScopeID: g.ID, EntityID: vs.UserID}, vs)
 		}
+	}
+	if reconcile {
+		reconcileScoped(
+			ctx, s.VoiceStates, g.ID, incomingVoiceStates,
+			func(vs types.VoiceStateData) snowflake.ID { return vs.UserID },
+			func(vs types.VoiceStateData) CompositeKey { return CompositeKey{ScopeID: g.ID, EntityID: vs.UserID} },
+			func(k CompositeKey, _ types.VoiceStateData) bool { return k.ScopeID == g.ID },
+		)
 	}
 	for _, p := range presences {
 		p.GuildID = g.ID
 		_ = s.Presences.Set(ctx, CompositeKey{ScopeID: g.ID, EntityID: p.User.ID}, p)
 	}
+	var incomingStages map[snowflake.ID]struct{}
+	if reconcile {
+		incomingStages = make(map[snowflake.ID]struct{}, len(stageInstances))
+	}
 	for _, st := range stageInstances {
 		st.GuildID = g.ID
+		if reconcile {
+			incomingStages[st.ChannelID] = struct{}{}
+		}
 		_ = s.StageInstances.Set(ctx, st.ChannelID, st)
+	}
+	if reconcile {
+		reconcileScoped(
+			ctx, s.StageInstances, g.ID, incomingStages,
+			func(st types.StageInstanceData) snowflake.ID { return st.ChannelID },
+			func(st types.StageInstanceData) snowflake.ID { return st.ChannelID },
+			func(_ snowflake.ID, st types.StageInstanceData) bool { return st.GuildID == g.ID },
+		)
+	}
+	var incomingEvents map[snowflake.ID]struct{}
+	if reconcile {
+		incomingEvents = make(map[snowflake.ID]struct{}, len(scheduledEvents))
 	}
 	for _, ev := range scheduledEvents {
 		ev.GuildID = g.ID
+		if reconcile {
+			incomingEvents[ev.ID] = struct{}{}
+		}
 		_ = s.ScheduledEvents.Set(ctx, CompositeKey{ScopeID: g.ID, EntityID: ev.ID}, ev)
+	}
+	if reconcile {
+		reconcileScoped(
+			ctx, s.ScheduledEvents, g.ID, incomingEvents,
+			func(ev types.GuildScheduledEventData) snowflake.ID { return ev.ID },
+			func(ev types.GuildScheduledEventData) CompositeKey {
+				return CompositeKey{ScopeID: g.ID, EntityID: ev.ID}
+			},
+			func(k CompositeKey, _ types.GuildScheduledEventData) bool { return k.ScopeID == g.ID },
+		)
+	}
+	var incomingSounds map[snowflake.ID]struct{}
+	if reconcile {
+		incomingSounds = make(map[snowflake.ID]struct{}, len(soundboardSounds))
 	}
 	for _, sb := range soundboardSounds {
 		sb.GuildID = option.Some(g.ID)
+		if reconcile {
+			incomingSounds[sb.SoundID] = struct{}{}
+		}
 		_ = s.SoundboardSounds.Set(ctx, CompositeKey{ScopeID: g.ID, EntityID: sb.SoundID}, sb)
 	}
+	if reconcile {
+		reconcileScoped(
+			ctx, s.SoundboardSounds, g.ID, incomingSounds,
+			func(sb types.SoundboardSoundData) snowflake.ID { return sb.SoundID },
+			func(sb types.SoundboardSoundData) CompositeKey {
+				return CompositeKey{ScopeID: g.ID, EntityID: sb.SoundID}
+			},
+			func(k CompositeKey, _ types.SoundboardSoundData) bool { return k.ScopeID == g.ID },
+		)
+	}
 	return nil
+}
+
+func isNoopStore[K comparable, V any](st Store[K, V]) bool {
+	switch st.(type) {
+	case NoopStore[K, V], *NoopStore[K, V]:
+		return true
+	default:
+		return false
+	}
+}
+
+func reconcileScoped[K comparable, V any](
+	ctx context.Context,
+	st Store[K, V],
+	guildID snowflake.ID,
+	incoming map[snowflake.ID]struct{},
+	idOf func(V) snowflake.ID,
+	keyOf func(V) K,
+	match func(K, V) bool,
+) {
+	var cached []V
+	if idx, ok := st.(ScopedStore[K, V]); ok {
+		var err error
+		cached, err = idx.GetByScope(ctx, guildID)
+		if err != nil {
+			return
+		}
+	} else {
+		if err := st.Range(ctx, func(k K, v V) bool {
+			if match(k, v) {
+				cached = append(cached, v)
+			}
+			return true
+		}); err != nil {
+			return
+		}
+	}
+	for _, v := range cached {
+		if _, keep := incoming[idOf(v)]; !keep {
+			_ = st.Delete(ctx, keyOf(v))
+		}
+	}
 }
 
 func (s *StateCache) upsertMember(ctx context.Context, m types.MemberData) error {

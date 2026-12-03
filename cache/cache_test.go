@@ -792,3 +792,134 @@ func TestGuildCreateReconcilesDeletedRolesAndEmojis(t *testing.T) {
 		t.Fatal("expected offline-deleted emoji 20 to be removed on second GUILD_CREATE")
 	}
 }
+
+func TestGuildDeleteWithNoopChannelsSweepsMessages(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultConfig()
+	cfg.Channels.Policy.Disabled = true
+	sc := NewStateCache(cfg)
+
+	if err := sc.ApplyGatewayEvent(ctx, "MESSAGE_CREATE", jsontext.Value(`{
+		"id": "101", "channel_id": "201", "guild_id": "10",
+		"author": {"id": "1", "username": "u"}, "content": "hi", "timestamp": "2026-01-01T00:00:00Z"
+	}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.ApplyGatewayEvent(ctx, "MESSAGE_CREATE", jsontext.Value(`{
+		"id": "102", "channel_id": "202", "guild_id": "20",
+		"author": {"id": "1", "username": "u"}, "content": "keep", "timestamp": "2026-01-01T00:00:00Z"
+	}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sc.ApplyGatewayEvent(ctx, "GUILD_DELETE", jsontext.Value(`{"id": "10"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := sc.Messages.Get(ctx, CompositeKey{ScopeID: 201, EntityID: 101}); ok {
+		t.Fatal("expected guild 10 message to be swept even when Channels uses NoopStore")
+	}
+	if _, ok, _ := sc.Messages.Get(ctx, CompositeKey{ScopeID: 202, EntityID: 102}); !ok {
+		t.Fatal("expected guild 20 message to remain cached")
+	}
+}
+
+func TestGuildCreateReconcilesAllGuildCollectionsAndPreservesPartial(t *testing.T) {
+	ctx := context.Background()
+	sc := NewStateCache(DefaultConfig())
+
+	firstCreate := jsontext.Value(`{
+		"id": "10",
+		"name": "Go Guild",
+		"owner_id": "1",
+		"channels": [
+			{"id": "100", "type": 0, "name": "general"},
+			{"id": "101", "type": 0, "name": "deleted-ch"}
+		],
+		"threads": [
+			{"id": "200", "type": 11, "name": "keep-thread"},
+			{"id": "201", "type": 11, "name": "deleted-thread"}
+		],
+		"members": [
+			{"user": {"id": "300", "username": "offline-mem"}, "roles": []}
+		],
+		"presences": [
+			{"user": {"id": "300"}, "status": "online"}
+		],
+		"voice_states": [
+			{"user_id": "400", "channel_id": "100", "session_id": "vs1"},
+			{"user_id": "401", "channel_id": "101", "session_id": "vs2"}
+		],
+		"stage_instances": [
+			{"id": "500", "channel_id": "100", "topic": "keep"},
+			{"id": "501", "channel_id": "101", "topic": "stale"}
+		],
+		"guild_scheduled_events": [
+			{"id": "600", "name": "keep-ev"},
+			{"id": "601", "name": "stale-ev"}
+		],
+		"soundboard_sounds": [
+			{"sound_id": "700", "name": "keep-sb"},
+			{"sound_id": "701", "name": "stale-sb"}
+		]
+	}`)
+	if err := sc.ApplyGatewayEvent(ctx, "GUILD_CREATE", firstCreate); err != nil {
+		t.Fatal(err)
+	}
+
+	secondCreate := jsontext.Value(`{
+		"id": "10",
+		"name": "Go Guild",
+		"owner_id": "1",
+		"channels": [{"id": "100", "type": 0, "name": "general"}],
+		"threads": [{"id": "200", "type": 11, "name": "keep-thread"}],
+		"voice_states": [{"user_id": "400", "channel_id": "100", "session_id": "vs1"}],
+		"stage_instances": [{"id": "500", "channel_id": "100", "topic": "keep"}],
+		"guild_scheduled_events": [{"id": "600", "name": "keep-ev"}],
+		"soundboard_sounds": [{"sound_id": "700", "name": "keep-sb"}]
+	}`)
+	if err := sc.ApplyGatewayEvent(ctx, "GUILD_CREATE", secondCreate); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []snowflake.ID{100, 200} {
+		if _, ok, _ := sc.Channels.Get(ctx, id); !ok {
+			t.Fatalf("expected channel/thread %d to remain cached", id)
+		}
+	}
+	for _, id := range []snowflake.ID{101, 201} {
+		if _, ok, _ := sc.Channels.Get(ctx, id); ok {
+			t.Fatalf("expected stale channel/thread %d to be reconciled out", id)
+		}
+	}
+	if _, ok, _ := sc.VoiceStates.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 400}); !ok {
+		t.Fatal("expected voice state 400 to remain")
+	}
+	if _, ok, _ := sc.VoiceStates.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 401}); ok {
+		t.Fatal("expected stale voice state 401 to be removed")
+	}
+	if _, ok, _ := sc.StageInstances.Get(ctx, 100); !ok {
+		t.Fatal("expected stage instance 100 to remain")
+	}
+	if _, ok, _ := sc.StageInstances.Get(ctx, 101); ok {
+		t.Fatal("expected stale stage instance 101 to be removed")
+	}
+	if _, ok, _ := sc.ScheduledEvents.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 600}); !ok {
+		t.Fatal("expected scheduled event 600 to remain")
+	}
+	if _, ok, _ := sc.ScheduledEvents.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 601}); ok {
+		t.Fatal("expected stale scheduled event 601 to be removed")
+	}
+	if _, ok, _ := sc.SoundboardSounds.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 700}); !ok {
+		t.Fatal("expected soundboard sound 700 to remain")
+	}
+	if _, ok, _ := sc.SoundboardSounds.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 701}); ok {
+		t.Fatal("expected stale soundboard sound 701 to be removed")
+	}
+	// Partial collections (Members and Presences) must still be preserved.
+	if _, ok, _ := sc.Members.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 300}); !ok {
+		t.Fatal("expected partial member 300 to be preserved across GUILD_CREATE")
+	}
+	if _, ok, _ := sc.Presences.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 300}); !ok {
+		t.Fatal("expected partial presence 300 to be preserved across GUILD_CREATE")
+	}
+}
