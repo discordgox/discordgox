@@ -1247,16 +1247,16 @@ func TestRouterGatewayCommandsComponentsModalsAndAwaitCoexistence(t *testing.T) 
 	)
 	inspectDef := builders.NewUserContextCommand("Inspect User")
 
+	doneEvents := make(chan string, 8)
 	r.MustCommand(pingDef, func(c *discord.InteractionContext) error {
 		appendTrace("ping")
 		_, err := c.ReplyContent(c.Context(), "pong", false)
+		doneEvents <- "ping"
 		return err
 	})
 	if err := r.RegisterDefinitions(adminDef, inspectDef); err != nil {
 		t.Fatalf("RegisterDefinitions: %v", err)
 	}
-
-	doneEvents := make(chan string, 8)
 	r.SubcommandGroup("admin", "roles", "assign", func(c *discord.InteractionContext) error {
 		appendTrace("admin.roles.assign")
 		_, err := c.ReplyContent(c.Context(), "assigned", true)
@@ -1366,7 +1366,7 @@ func TestRouterGatewayCommandsComponentsModalsAndAwaitCoexistence(t *testing.T) 
 		"data": map[string]any{"name": "panic_cmd", "type": 1},
 	})
 
-	expectedDone := map[string]bool{"subcmd": false, "usercmd": false, "auto": false, "button": false, "select": false, "modal": false}
+	expectedDone := map[string]bool{"ping": false, "subcmd": false, "usercmd": false, "auto": false, "button": false, "select": false, "modal": false}
 	for range len(expectedDone) {
 		select {
 		case tag := <-doneEvents:

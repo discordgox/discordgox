@@ -439,7 +439,7 @@ func TestManagerMultiShardAndRouting(t *testing.T) {
 		Token:             "tok",
 		Intents:           bitfield.IntentGuilds,
 		REST:              restClient,
-		IdentifyWindow:    40 * time.Millisecond,
+		IdentifyWindow:    120 * time.Millisecond,
 		InitialJitterFunc: func(time.Duration) time.Duration { return time.Second },
 	})
 
@@ -467,7 +467,7 @@ func TestManagerMultiShardAndRouting(t *testing.T) {
 	}
 	delta := identifyTimes[1].Sub(identifyTimes[0])
 	mu.Unlock()
-	if delta < 30*time.Millisecond {
+	if delta < 60*time.Millisecond {
 		t.Fatalf("IdentifyThrottler did not enforce max_concurrency=1 window (delta=%v)", delta)
 	}
 
