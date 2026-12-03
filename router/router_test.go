@@ -14,6 +14,7 @@ import (
 	"github.com/discordgox/discordgox/snowflake"
 	"github.com/discordgox/discordgox/types"
 	"io"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -380,5 +381,51 @@ func TestWebhookHandlerRejectsStaleTimestampBeforeReadingBody(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+}
+
+func TestWebhookHandlerRejectsOverflowTimestampBeforeReadingBody(t *testing.T) {
+	t.Parallel()
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	h, err := router.NewWebhookHandler(
+		hex.EncodeToString(pub),
+		func(context.Context, types.InteractionData, *router.WebhookResponder) error {
+			return nil
+		},
+		router.WithMaxTimestampSkew(time.Minute),
+	)
+	if err != nil {
+		t.Fatalf("NewWebhookHandler: %v", err)
+	}
+	for _, ts := range []string{"20000000000", strconv.FormatInt(math.MaxInt64, 10), "-20000000000"} {
+		req := httptest.NewRequest(http.MethodPost, "/interactions", panicOnReadBody{})
+		req.Header.Set(router.HeaderTimestamp, ts)
+		req.Header.Set(router.HeaderSignature, hex.EncodeToString(make([]byte, ed25519.SignatureSize)))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("timestamp %q status = %d, want 401", ts, rec.Code)
+		}
+	}
+}
+
+func TestVerifyRequestAcceptsWhitespaceTrimmedSignature(t *testing.T) {
+	t.Parallel()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	body := []byte(`{"id":"1","type":1}`)
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+	signWebhookRequest(req, priv, ts, body)
+	req.Header.Set(router.HeaderSignature, "  "+req.Header.Get(router.HeaderSignature)+"\t ")
+
+	got, err := router.VerifyRequest(httptest.NewRecorder(), req, pub, 0)
+	if err != nil {
+		t.Fatalf("VerifyRequest: %v", err)
+	}
+	if !bytes.Equal(got, body) {
+		t.Fatalf("VerifyRequest body = %q, want %q", got, body)
 	}
 }

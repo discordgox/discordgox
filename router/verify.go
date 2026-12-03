@@ -42,24 +42,34 @@ func ParsePublicKey(hexKey string) (ed25519.PublicKey, error) {
 	return ed25519.PublicKey(raw), nil
 }
 
+func decodeSignatureHex(hexSig string, dst *[ed25519.SignatureSize]byte) bool {
+	if len(hexSig) != ed25519.SignatureSize*2 {
+		return false
+	}
+	_, err := hex.Decode(dst[:], []byte(hexSig))
+	return err == nil
+}
+
+func verifyDecodedSignature(pubKey ed25519.PublicKey, timestamp string, body, sig []byte) bool {
+	if len(pubKey) != ed25519.PublicKeySize || timestamp == "" || len(sig) != ed25519.SignatureSize {
+		return false
+	}
+	msg := make([]byte, len(timestamp)+len(body))
+	copy(msg, timestamp)
+	copy(msg[len(timestamp):], body)
+	return ed25519.Verify(pubKey, msg, sig)
+}
+
 // VerifySignature verifies Discord's Ed25519 signature over timestamp || body.
 func VerifySignature(pubKey ed25519.PublicKey, timestamp string, body []byte, hexSig string) bool {
 	if len(pubKey) != ed25519.PublicKeySize || timestamp == "" {
 		return false
 	}
-	hexSig = strings.TrimSpace(hexSig)
-	if len(hexSig) != ed25519.SignatureSize*2 {
-		return false
-	}
 	var sig [ed25519.SignatureSize]byte
-	if _, err := hex.Decode(sig[:], []byte(hexSig)); err != nil {
+	if !decodeSignatureHex(strings.TrimSpace(hexSig), &sig) {
 		return false
 	}
-
-	msg := make([]byte, len(timestamp)+len(body))
-	copy(msg, timestamp)
-	copy(msg[len(timestamp):], body)
-	return ed25519.Verify(pubKey, msg, sig[:])
+	return verifyDecodedSignature(pubKey, timestamp, body, sig[:])
 }
 
 // VerifyRequest reads and size-limits the request body, then verifies Discord's
@@ -68,15 +78,13 @@ func VerifyRequest(w http.ResponseWriter, r *http.Request, pubKey ed25519.Public
 	if len(pubKey) != ed25519.PublicKeySize {
 		return nil, ErrInvalidPublicKey
 	}
-	sig := r.Header.Get(HeaderSignature)
+	hexSig := strings.TrimSpace(r.Header.Get(HeaderSignature))
 	ts := r.Header.Get(HeaderTimestamp)
-	if strings.TrimSpace(sig) == "" || ts == "" {
+	if hexSig == "" || ts == "" {
 		return nil, ErrMissingSignature
 	}
-	if len(sig) != ed25519.SignatureSize*2 {
-		return nil, ErrInvalidSignature
-	}
-	if _, err := hex.DecodeString(sig); err != nil {
+	var sig [ed25519.SignatureSize]byte
+	if !decodeSignatureHex(hexSig, &sig) {
 		return nil, ErrInvalidSignature
 	}
 	if maxBodyBytes <= 0 {
@@ -92,7 +100,7 @@ func VerifyRequest(w http.ResponseWriter, r *http.Request, pubKey ed25519.Public
 		return nil, err
 	}
 
-	if !VerifySignature(pubKey, ts, body, sig) {
+	if !verifyDecodedSignature(pubKey, ts, body, sig[:]) {
 		return nil, ErrInvalidSignature
 	}
 	return body, nil
