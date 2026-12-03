@@ -1226,3 +1226,334 @@ func TestShardAsyncHandlerQueuePreventsZombieHeartbeat(t *testing.T) {
 		t.Fatalf("connection count = %d, want 1 (slow async handler should not trigger zombie)", n)
 	}
 }
+
+func TestShardHandlerQueueReadyOrdering(t *testing.T) {
+	t.Parallel()
+
+	readyStarted := make(chan struct{})
+	releaseReady := make(chan struct{})
+	var readyProcessed atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"op":10,"d":{"heartbeat_interval":5000}}`))
+		if _, _, err := conn.Read(ctx); err != nil {
+			return
+		}
+		ready := `{"op":0,"s":1,"t":"READY","d":{"v":10,"user":{"id":"1","username":"b"},"guilds":[],"session_id":"s1","resume_gateway_url":"ws://` + r.Host + `"}}`
+		_ = conn.Write(ctx, websocket.MessageText, []byte(ready))
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	sh := NewShard(ShardConfig{
+		Token:              "tok",
+		GatewayURL:         "ws" + strings.TrimPrefix(srv.URL, "http"),
+		DisableCompression: true,
+		HandlerQueueSize:   8,
+		InitialJitterFunc:  func(time.Duration) time.Duration { return 5 * time.Millisecond },
+		Handler: func(_ context.Context, _ int, ev string, _ jsontext.Value) {
+			if ev == "READY" {
+				close(readyStarted)
+				<-releaseReady
+				readyProcessed.Store(true)
+			}
+		},
+	})
+
+	connectDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		connectDone <- sh.Connect(ctx)
+	}()
+
+	select {
+	case <-readyStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for READY handler")
+	}
+
+	// Ready() / Connect() must NOT complete while the READY handler is still blocked.
+	select {
+	case err := <-connectDone:
+		t.Fatalf("Connect returned early before READY handler completed: %v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+	if readyProcessed.Load() {
+		t.Fatal("readyProcessed unexpectedly true before release")
+	}
+
+	close(releaseReady)
+	select {
+	case err := <-connectDone:
+		if err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Connect after READY release")
+	}
+	if !readyProcessed.Load() {
+		t.Fatal("expected readyProcessed to be true when Connect returned")
+	}
+	_ = sh.Close(context.Background())
+}
+
+type recordingSessionStore struct {
+	inner     *MemorySessionStore
+	mu        sync.Mutex
+	onSave    func(SessionInfo)
+	savedSeqs []int64
+}
+
+func (r *recordingSessionStore) Load(ctx context.Context, shardID int) (*SessionInfo, error) {
+	return r.inner.Load(ctx, shardID)
+}
+
+func (r *recordingSessionStore) Save(ctx context.Context, info SessionInfo) error {
+	r.mu.Lock()
+	r.savedSeqs = append(r.savedSeqs, info.Sequence)
+	cb := r.onSave
+	r.mu.Unlock()
+	if cb != nil {
+		cb(info)
+	}
+	return r.inner.Save(ctx, info)
+}
+
+func (r *recordingSessionStore) Delete(ctx context.Context, shardID int) error {
+	return r.inner.Delete(ctx, shardID)
+}
+
+func TestShardHandlerQueueDrainsOnReconnectAndCloseResumable(t *testing.T) {
+	t.Parallel()
+
+	var (
+		handledCount   atomic.Int32
+		handlerCtxErrs atomic.Int32
+		sawSeq3AtSave  atomic.Bool
+		connNum        atomic.Int32
+		reconnectSeen  = make(chan struct{})
+	)
+
+	store := &recordingSessionStore{
+		inner: NewMemorySessionStore(),
+		onSave: func(info SessionInfo) {
+			if info.Sequence == 3 && handledCount.Load() == 2 {
+				sawSeq3AtSave.Store(true)
+			}
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+
+		n := connNum.Add(1)
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"op":10,"d":{"heartbeat_interval":5000}}`))
+		if _, _, err := conn.Read(ctx); err != nil {
+			return
+		}
+		if n == 1 {
+			ready := `{"op":0,"s":1,"t":"READY","d":{"v":10,"user":{"id":"1","username":"b"},"guilds":[],"session_id":"s1","resume_gateway_url":"ws://` + r.Host + `"}}`
+			_ = conn.Write(ctx, websocket.MessageText, []byte(ready))
+			_ = conn.Write(ctx, websocket.MessageText, []byte(`{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"m1"}}`))
+			_ = conn.Write(ctx, websocket.MessageText, []byte(`{"op":0,"s":3,"t":"MESSAGE_CREATE","d":{"id":"m2"}}`))
+			_ = conn.Write(ctx, websocket.MessageText, []byte(`{"op":7,"d":null}`))
+			for {
+				if _, _, err := conn.Read(ctx); err != nil {
+					return
+				}
+			}
+		}
+
+		// Second connection receives RESUME.
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"op":0,"s":4,"t":"RESUMED","d":{}}`))
+		close(reconnectSeen)
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"op":0,"s":5,"t":"MESSAGE_CREATE","d":{"id":"m3"}}`))
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	sh := NewShard(ShardConfig{
+		Token:              "tok",
+		GatewayURL:         "ws" + strings.TrimPrefix(srv.URL, "http"),
+		DisableCompression: true,
+		SessionStore:       store,
+		HandlerQueueSize:   16,
+		BackoffBase:        10 * time.Millisecond,
+		BackoffMax:         20 * time.Millisecond,
+		InitialJitterFunc:  func(time.Duration) time.Duration { return 5 * time.Millisecond },
+		Handler: func(ctx context.Context, _ int, ev string, _ jsontext.Value) {
+			if ev == "MESSAGE_CREATE" {
+				if handledCount.Load() == 0 {
+					// Block first message briefly so s=3 and Op 7 arrive while buffered.
+					time.Sleep(40 * time.Millisecond)
+				}
+				if ctx.Err() != nil {
+					handlerCtxErrs.Add(1)
+				}
+				handledCount.Add(1)
+			}
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := sh.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	select {
+	case <-reconnectSeen:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for reconnect")
+	}
+
+	// Give s=5 a moment to arrive, then CloseResumable and verify all 3 messages ran.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && handledCount.Load() < 3 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := sh.CloseResumable(ctx); err != nil {
+		t.Fatalf("CloseResumable: %v", err)
+	}
+
+	if got := handledCount.Load(); got != 3 {
+		t.Fatalf("handledCount = %d, want 3", got)
+	}
+	if errs := handlerCtxErrs.Load(); errs != 0 {
+		t.Fatalf("handlerCtxErrs = %d, want 0 (drained events must receive non-canceled ctx)", errs)
+	}
+	if !sawSeq3AtSave.Load() {
+		t.Fatalf("expected SessionStore.Save(seq=3) only after both pre-reconnect events finished")
+	}
+	persisted, err := store.Load(context.Background(), 0)
+	if err != nil || persisted == nil || persisted.Sequence != 5 {
+		t.Fatalf("persisted session = %+v (%v), want Sequence 5", persisted, err)
+	}
+}
+
+func TestShardSendReReadsConnAfterBudgetWait(t *testing.T) {
+	t.Parallel()
+
+	oldSrvRecv := make(chan string, 1)
+	newSrvRecv := make(chan string, 1)
+
+	makeWSPair := func(recv chan<- string) (*httptest.Server, *websocket.Conn) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			for {
+				_, msg, err := c.Read(r.Context())
+				if err != nil {
+					return
+				}
+				select {
+				case recv <- string(msg):
+				default:
+				}
+			}
+		}))
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+		c, _, err := websocket.Dial(context.Background(), wsURL, nil)
+		if err != nil {
+			srv.Close()
+			t.Fatalf("websocket.Dial: %v", err)
+		}
+		return srv, c
+	}
+
+	oldSrv, oldConn := makeWSPair(oldSrvRecv)
+	defer oldSrv.Close()
+	defer oldConn.CloseNow()
+
+	newSrv, newConn := makeWSPair(newSrvRecv)
+	defer newSrv.Close()
+	defer newConn.CloseNow()
+
+	var clockMu sync.Mutex
+	fakeNow := time.Unix(0, 0)
+	sh := NewShard(ShardConfig{Token: "tok", GatewayURL: "ws://127.0.0.1:1"})
+	sh.nowFunc = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fakeNow
+	}
+
+	for range maxShardSendsPerMinute {
+		if err := sh.waitSendBudget(context.Background()); err != nil {
+			t.Fatalf("warmup waitSendBudget: %v", err)
+		}
+	}
+
+	sh.setConn(oldConn)
+	sh.sleepBudget = func(_ context.Context, _ time.Duration) error {
+		// Simulate reconnect completing during send-budget backoff.
+		sh.clearConn(oldConn, CloseCodeResuming, "reconnect")
+		sh.setConn(newConn)
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(2 * time.Minute)
+		clockMu.Unlock()
+		return nil
+	}
+
+	if err := sh.Send(context.Background(), types.GatewayOpPresenceUpdate, map[string]string{"status": "idle"}); err != nil {
+		t.Fatalf("Send after reconnect = %v, want nil", err)
+	}
+
+	select {
+	case msg := <-newSrvRecv:
+		if !strings.Contains(msg, "idle") {
+			t.Fatalf("newConn received %q, want idle payload", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Send to transmit on newConn")
+	}
+	select {
+	case msg := <-oldSrvRecv:
+		t.Fatalf("oldConn unexpectedly received %q", msg)
+	default:
+	}
+
+	// Clearing conn to nil during budget wait must fail cleanly with not-connected.
+	sh.sleepBudget = func(_ context.Context, _ time.Duration) error {
+		sh.clearConn(newConn, CloseCodeResuming, "dropped")
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(2 * time.Minute)
+		clockMu.Unlock()
+		return nil
+	}
+	clockMu.Lock()
+	// Exhaust budget again at current fakeNow.
+	clockMu.Unlock()
+	for range maxShardSendsPerMinute - 1 {
+		if err := sh.waitSendBudget(context.Background()); err != nil {
+			t.Fatalf("refill waitSendBudget: %v", err)
+		}
+	}
+	if err := sh.Send(context.Background(), types.GatewayOpPresenceUpdate, map[string]string{"status": "dnd"}); err == nil || !strings.Contains(err.Error(), "not connected") {
+		t.Fatalf("Send with cleared conn = %v, want not connected error", err)
+	}
+}
