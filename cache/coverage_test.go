@@ -246,7 +246,7 @@ func TestCloneIsolationAndSweeper(t *testing.T) {
 				Buttons:    []string{"Join"},
 				Timestamps: &types.ActivityTimestamps{Start: option.Some(int64(1))},
 				Emoji:      &types.ActivityEmoji{Name: "🔥"},
-				Party:      &types.ActivityParty{ID: option.Some("p1"), Size: [2]int{1, 4}},
+				Party:      &types.ActivityParty{ID: option.Some("p1"), Size: []int{1, 4}},
 				Assets:     &types.ActivityAssets{LargeImage: option.Some("img")},
 				Secrets:    &types.ActivitySecrets{Join: option.Some("sec")},
 			},
@@ -254,8 +254,9 @@ func TestCloneIsolationAndSweeper(t *testing.T) {
 	}
 	prCloned := ClonePresence(prOrig)
 	prCloned.Activities[0].Buttons[0] = "Mutated"
+	prCloned.Activities[0].Party.Size[0] = 9
 	prCloned.Activities[0].Assets.LargeImage = option.Some("other")
-	if prOrig.Activities[0].Buttons[0] != "Join" || prOrig.Activities[0].Assets.LargeImage.ValueOr("") != "img" {
+	if prOrig.Activities[0].Buttons[0] != "Join" || prOrig.Activities[0].Party.Size[0] != 1 || prOrig.Activities[0].Assets.LargeImage.ValueOr("") != "img" {
 		t.Fatal("ClonePresence mutated original")
 	}
 

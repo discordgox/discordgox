@@ -210,6 +210,8 @@ type InteractionData struct {
 	GuildLocale                  option.Optional[Locale]                     `json:"guild_locale,omitzero"`
 	Context                      option.Optional[InteractionContextType]     `json:"context,omitzero"`
 	AuthorizingIntegrationOwners map[ApplicationIntegrationType]snowflake.ID `json:"authorizing_integration_owners,omitzero"`
+	Entitlements                 []EntitlementData                           `json:"entitlements,omitzero"`
+	AttachmentSizeLimit          option.Optional[int]                        `json:"attachment_size_limit,omitzero"`
 }
 
 // InteractionCallbackData holds the response payload sent inside an InteractionCallback.
