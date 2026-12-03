@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/discordgox/discordgox/metrics"
 	"github.com/discordgox/discordgox/option"
 	"github.com/discordgox/discordgox/snowflake"
 	"github.com/discordgox/discordgox/types"
@@ -921,5 +922,95 @@ func TestGuildCreateReconcilesAllGuildCollectionsAndPreservesPartial(t *testing.
 	}
 	if _, ok, _ := sc.Presences.Get(ctx, CompositeKey{ScopeID: 10, EntityID: 300}); !ok {
 		t.Fatal("expected partial presence 300 to be preserved across GUILD_CREATE")
+	}
+}
+
+func TestScopeIndexedStoreSingleMissMetricOnExpiredKey(t *testing.T) {
+	ctx := t.Context()
+	var misses atomic.Int32
+	rec := &metrics.Funcs{
+		CacheAccess: func(entity string, hit bool) {
+			if entity == "roles" && !hit {
+				misses.Add(1)
+			}
+		},
+	}
+
+	inner := NewMemoryStore(Policy[CompositeKey, types.RoleData]{
+		EntityName: "roles",
+		TTL:        15 * time.Millisecond,
+		Metrics:    rec,
+	})
+	idx := newScopeIndexedStore(inner, compositeScope[types.RoleData])
+	inner.SetEvictHook(func(k CompositeKey) { idx.removeKey(k) })
+
+	k := CompositeKey{ScopeID: 10, EntityID: 1}
+	if err := idx.Set(ctx, k, types.RoleData{ID: 1, Name: "role"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	vals, err := idx.GetByScope(ctx, 10)
+	if err != nil {
+		t.Fatalf("GetByScope error: %v", err)
+	}
+	if len(vals) != 0 {
+		t.Fatalf("expected 0 live roles after TTL expiration, got %d", len(vals))
+	}
+	if got := misses.Load(); got != 1 {
+		t.Fatalf("miss metric count = %d, want 1 (must not double-count on stale prune)", got)
+	}
+
+	// Second GetByScope sees empty scope index and incurs 0 misses.
+	if vals2, err := idx.GetByScope(ctx, 10); err != nil || len(vals2) != 0 {
+		t.Fatalf("second GetByScope = (%v, %v), want empty", vals2, err)
+	}
+	if got := misses.Load(); got != 1 {
+		t.Fatalf("miss metric count after second GetByScope = %d, want 1", got)
+	}
+}
+
+func TestScopeIndexedStoreConcurrentSetDeleteGetByScopeRace(t *testing.T) {
+	ctx := t.Context()
+	inner := NewMemoryStore(Policy[CompositeKey, types.RoleData]{
+		EntityName: "roles",
+		MaxSize:    16,
+	})
+	idx := newScopeIndexedStore(inner, compositeScope[types.RoleData])
+	inner.SetEvictHook(func(k CompositeKey) { idx.removeKey(k) })
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 80 {
+				key := CompositeKey{ScopeID: snowflake.ID(10 + (i % 3)), EntityID: snowflake.ID(100 + (id+i)%6)}
+				switch i % 3 {
+				case 0:
+					_ = idx.Set(ctx, key, types.RoleData{ID: key.EntityID, Name: "r"})
+				case 1:
+					_ = idx.Delete(ctx, key)
+				default:
+					_, _ = idx.GetByScope(ctx, key.ScopeID)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Every key remaining in any scope snapshot must currently exist in inner or clean cleanly.
+	for _, scopeID := range []snowflake.ID{10, 11, 12} {
+		vals, err := idx.GetByScope(ctx, scopeID)
+		if err != nil {
+			t.Fatalf("GetByScope(%d): %v", scopeID, err)
+		}
+		if _, err := idx.DeleteByScope(ctx, scopeID); err != nil {
+			t.Fatalf("DeleteByScope(%d): %v", scopeID, err)
+		}
+		after, err := idx.GetByScope(ctx, scopeID)
+		if err != nil || len(after) != 0 {
+			t.Fatalf("expected empty scope %d after DeleteByScope (had %d vals), got len=%d err=%v", scopeID, len(vals), len(after), err)
+		}
 	}
 }

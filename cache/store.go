@@ -300,6 +300,19 @@ func (m *MemoryStore[K, V]) Set(ctx context.Context, key K, val V) error {
 	return nil
 }
 
+func (m *MemoryStore[K, V]) exists(key K) bool {
+	sh := m.shardFor(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+
+	elem, ok := sh.items[key]
+	if !ok {
+		return false
+	}
+	entry := elem.Value.(*lruEntry[K, V])
+	return entry.expiresAt.IsZero() || !time.Now().After(entry.expiresAt)
+}
+
 // Delete removes key from the store if present.
 func (m *MemoryStore[K, V]) Delete(ctx context.Context, key K) error {
 	if err := ctx.Err(); err != nil {

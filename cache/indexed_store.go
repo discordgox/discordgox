@@ -34,7 +34,6 @@ type keyIndexShard[K comparable] struct {
 
 type scopeIndexShard[K comparable] struct {
 	mu      sync.RWMutex
-	gen     uint64
 	byScope map[snowflake.ID]map[K]struct{}
 }
 
@@ -102,11 +101,8 @@ func (s *scopeIndexedStore[K, V]) Set(ctx context.Context, key K, val V) error {
 	if err := s.inner.Set(ctx, key, val); err != nil {
 		return err
 	}
-	if mem, ok := s.inner.(*MemoryStore[K, V]); ok && mem.policy.RetainFilter != nil && !mem.policy.RetainFilter(key, val) {
-		s.removeKey(key)
-		return nil
-	}
 
+	mem, isMem := s.inner.(*MemoryStore[K, V])
 	newScope, hasNew := s.scopeOf(key, val)
 	if !hasNew {
 		newScope = 0
@@ -114,6 +110,11 @@ func (s *scopeIndexedStore[K, V]) Set(ctx context.Context, key K, val V) error {
 
 	ks := s.keyShardFor(key)
 	ks.mu.Lock()
+	if isMem && !mem.exists(key) {
+		s.removeKeyLocked(ks, key)
+		ks.mu.Unlock()
+		return nil
+	}
 	oldScope, existed := ks.keyScopes[key]
 	if existed && oldScope == newScope && newScope != 0 {
 		ks.mu.Unlock()
@@ -129,7 +130,6 @@ func (s *scopeIndexedStore[K, V]) Set(ctx context.Context, key K, val V) error {
 				delete(oldSS.byScope, oldScope)
 			}
 		}
-		oldSS.gen++
 		oldSS.mu.Unlock()
 	}
 	if newScope != 0 {
@@ -141,7 +141,6 @@ func (s *scopeIndexedStore[K, V]) Set(ctx context.Context, key K, val V) error {
 			newSS.byScope[newScope] = set
 		}
 		set[key] = struct{}{}
-		newSS.gen++
 		newSS.mu.Unlock()
 		ks.keyScopes[key] = newScope
 	}
@@ -173,7 +172,6 @@ func (s *scopeIndexedStore[K, V]) Clear(ctx context.Context) error {
 		ss := &s.scopeShards[i]
 		ss.mu.Lock()
 		clear(ss.byScope)
-		ss.gen++
 		ss.mu.Unlock()
 	}
 	for i := indexShardCount - 1; i >= 0; i-- {
@@ -217,9 +215,14 @@ func (s *scopeIndexedStore[K, V]) Range(ctx context.Context, fn func(key K, val 
 func (s *scopeIndexedStore[K, V]) removeKey(key K) bool {
 	ks := s.keyShardFor(key)
 	ks.mu.Lock()
+	existed := s.removeKeyLocked(ks, key)
+	ks.mu.Unlock()
+	return existed
+}
+
+func (s *scopeIndexedStore[K, V]) removeKeyLocked(ks *keyIndexShard[K], key K) bool {
 	oldScope, existed := ks.keyScopes[key]
 	if !existed {
-		ks.mu.Unlock()
 		return false
 	}
 	delete(ks.keyScopes, key)
@@ -232,10 +235,7 @@ func (s *scopeIndexedStore[K, V]) removeKey(key K) bool {
 			delete(ss.byScope, oldScope)
 		}
 	}
-	ss.gen++
 	ss.mu.Unlock()
-
-	ks.mu.Unlock()
 	return true
 }
 
@@ -279,8 +279,16 @@ func (s *scopeIndexedStore[K, V]) GetByScope(ctx context.Context, scopeID snowfl
 			stale = append(stale, k)
 		}
 	}
+	mem, isMem := s.inner.(*MemoryStore[K, V])
 	for _, k := range stale {
-		if _, ok, gErr := s.inner.Get(ctx, k); gErr == nil && !ok {
+		if isMem {
+			ks := s.keyShardFor(k)
+			ks.mu.Lock()
+			if !mem.exists(k) {
+				s.removeKeyLocked(ks, k)
+			}
+			ks.mu.Unlock()
+		} else if _, ok, gErr := s.inner.Get(ctx, k); gErr == nil && !ok {
 			s.removeKey(k)
 		}
 	}
