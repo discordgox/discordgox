@@ -459,7 +459,7 @@ func (c *Client) Do(ctx context.Context, req Request, out any, opts ...RequestOp
 				retryAfter = time.Second
 			}
 
-			isGlobal := rlPayload.Global || resp.Header.Get("X-RateLimit-Global") != ""
+			isGlobal := rlPayload.Global || resp.Header.Get("X-RateLimit-Global") != "" || resp.Header.Get("X-RateLimit-Scope") == "global"
 			lease.Release(resp.Header, resp.StatusCode, retryAfter, isGlobal)
 			if c.metrics != nil {
 				c.metrics.OnRESTRateLimit(req.Route.BucketRoute, isGlobal, retryAfter)
