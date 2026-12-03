@@ -321,6 +321,13 @@ func (m *Matcher[H]) Add(pattern string, handler H) error {
 		return nil
 	}
 
+	for i := range m.dynamic {
+		if m.dynamic[i].pattern.raw == pattern {
+			m.dynamic[i].handler = handler
+			return nil
+		}
+	}
+
 	m.nextSeq++
 	m.dynamic = append(m.dynamic, routeEntry[H]{
 		pattern: pat,

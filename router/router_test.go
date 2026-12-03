@@ -338,6 +338,11 @@ func TestPatternMatcherSpecificityAndParams(t *testing.T) {
 	if _, _, ok := m.Match("completely:unknown"); ok {
 		t.Fatal("expected unknown custom_id not to match")
 	}
+
+	m.MustAdd("ticket:{id}", "by_id_updated")
+	if h, params, ok := m.Match("ticket:42"); !ok || h != "by_id_updated" || params.Value("id") != "42" {
+		t.Fatalf("Match(ticket:42) after re-register = (%q, %+v, %v), want by_id_updated", h, params, ok)
+	}
 }
 
 type panicOnReadBody struct{}
