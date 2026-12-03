@@ -65,6 +65,9 @@ func ReadULEB128(src []byte) (val uint64, n int, err error) {
 
 // DAVEEngine abstracts the underlying MLS / AES-GCM E2EE cryptographic backend
 // (such as bindings to libdave / RFC 9420 MLS) driven by DAVECoordinator.
+//
+// AddUser and AssignSSRCToCodec must tolerate idempotent re-synchronization after
+// reconnects or mid-session Reinit calls (OpDavePrepareEpoch / invalid transition).
 type DAVEEngine interface {
 	MaxProtocolVersion() int
 	Reinit(protocolVersion int, userID, channelID snowflake.ID) (keyPackage []byte, err error)

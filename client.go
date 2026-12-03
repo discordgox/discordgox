@@ -347,6 +347,9 @@ type Client struct {
 	voiceMu           sync.Mutex
 	voiceConns        map[Snowflake]*voice.Connection
 	voiceJoining      map[Snowflake]int
+	voiceJoins        map[Snowflake]*activeVoiceJoin
+	nextVoiceJoinID   uint64
+	voiceClosing      bool
 	voiceHandlersOnce sync.Once
 
 	chunkMu        sync.Mutex
@@ -402,6 +405,7 @@ func New(token string, opts ...ClientOption) (*Client, error) {
 		eventOverflow: cfg.orderedChannelOverflow,
 		voiceConns:    make(map[Snowflake]*voice.Connection),
 		voiceJoining:  make(map[Snowflake]int),
+		voiceJoins:    make(map[Snowflake]*activeVoiceJoin),
 		chunkWaiters:  make(map[string]*memberChunkWaiter),
 		eventPool:     newChannelEventPool(cfg.orderedChannelWorkers, cfg.orderedChannelQueueSize, cfg.orderedChannelOverflow, cfg.logger),
 	}
