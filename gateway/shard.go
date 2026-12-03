@@ -457,8 +457,9 @@ type connResult struct {
 }
 
 type queuedDispatch struct {
-	typ  string
-	data jsontext.Value
+	typ       string
+	data      jsontext.Value
+	markReady bool
 }
 
 func (s *Shard) runLoop(ctx context.Context) {
@@ -605,24 +606,32 @@ func (s *Shard) runConnection(parentCtx context.Context) connResult {
 		s.heartbeatLoop(connCtx, conn, interval)
 	}()
 
-	var dispatchCh chan queuedDispatch
+	var (
+		dispatchCh chan queuedDispatch
+		handlerWG  sync.WaitGroup
+	)
 	if s.config.Handler != nil && s.config.HandlerQueueSize > 0 {
 		dispatchCh = make(chan queuedDispatch, s.config.HandlerQueueSize)
-		wg.Add(1)
+		handlerCtx := context.WithoutCancel(parentCtx)
+		handlerWG.Add(1)
 		go func() {
-			defer wg.Done()
-			for {
-				select {
-				case item := <-dispatchCh:
-					start := time.Now()
-					s.config.Handler(connCtx, s.config.ShardID, item.typ, item.data)
-					if s.config.Metrics != nil {
-						s.config.Metrics.OnGatewayEvent(s.config.ShardID, item.typ, time.Since(start))
-					}
-				case <-connCtx.Done():
-					return
+			defer handlerWG.Done()
+			for item := range dispatchCh {
+				start := time.Now()
+				s.config.Handler(handlerCtx, s.config.ShardID, item.typ, item.data)
+				if s.config.Metrics != nil {
+					s.config.Metrics.OnGatewayEvent(s.config.ShardID, item.typ, time.Since(start))
+				}
+				if item.markReady {
+					s.markReady()
 				}
 			}
+		}()
+		// Registered after flushSession (LIFO) so buffered dispatches finish
+		// before session state is persisted on reconnect or resumable shutdown.
+		defer func() {
+			close(dispatchCh)
+			handlerWG.Wait()
 		}()
 	}
 
@@ -735,10 +744,19 @@ func (s *Shard) runConnection(parentCtx context.Context) connResult {
 			return connResult{wasReady: wasReady, minBackoff: minBackoff}
 
 		case types.GatewayOpDispatch:
+			prevSeq := s.seq.Load()
+			var (
+				hadCachedSeq  bool
+				prevCachedSeq int64
+				prevDirty     bool
+			)
 			if seq, ok := p.Seq.Get(); ok && seq > 0 {
 				s.seq.Store(seq)
 				s.sessionMu.Lock()
 				if s.cachedSession != nil && s.cachedSession.Sequence != seq {
+					hadCachedSeq = true
+					prevCachedSeq = s.cachedSession.Sequence
+					prevDirty = s.sessionDirty
 					s.cachedSession.Sequence = seq
 					s.sessionDirty = true
 				}
@@ -784,12 +802,22 @@ func (s *Shard) runConnection(parentCtx context.Context) connResult {
 			if s.config.Handler != nil {
 				if dispatchCh != nil {
 					item := queuedDispatch{
-						typ:  p.Type,
-						data: jsontext.Value(slices.Clone(p.Data)),
+						typ:       p.Type,
+						data:      jsontext.Value(slices.Clone(p.Data)),
+						markReady: shouldMarkReady,
 					}
 					select {
 					case dispatchCh <- item:
 					case <-connCtx.Done():
+						s.seq.Store(prevSeq)
+						if hadCachedSeq {
+							s.sessionMu.Lock()
+							if s.cachedSession != nil {
+								s.cachedSession.Sequence = prevCachedSeq
+								s.sessionDirty = prevDirty
+							}
+							s.sessionMu.Unlock()
+						}
 						return connResult{wasReady: wasReady, err: connCtx.Err()}
 					}
 				} else {
@@ -798,9 +826,11 @@ func (s *Shard) runConnection(parentCtx context.Context) connResult {
 					if s.config.Metrics != nil {
 						s.config.Metrics.OnGatewayEvent(s.config.ShardID, p.Type, time.Since(start))
 					}
+					if shouldMarkReady {
+						s.markReady()
+					}
 				}
-			}
-			if shouldMarkReady {
+			} else if shouldMarkReady {
 				s.markReady()
 			}
 		}
