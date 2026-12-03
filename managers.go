@@ -62,16 +62,35 @@ func (m *GuildManager) FetchWithCounts(ctx context.Context, id Snowflake, withCo
 	if err != nil {
 		return nil, err
 	}
-	_ = m.c.State.Guilds.Set(ctx, g.ID, *g)
-	for _, r := range g.Roles {
-		_ = m.c.State.Roles.Set(ctx, cache.CompositeKey{ScopeID: g.ID, EntityID: r.ID}, r)
+	m.c.cacheRESTGuild(ctx, *g)
+	return m.c.wrapGuild(*g, false), nil
+}
+
+func (c *Client) cacheRESTGuild(ctx context.Context, g types.GuildData) {
+	if c == nil || c.State == nil {
+		return
 	}
-	for _, em := range g.Emojis {
+	roles := g.Roles
+	emojis := g.Emojis
+	g.Roles = nil
+	g.Emojis = nil
+	g.Channels = nil
+	g.Threads = nil
+	g.Members = nil
+	g.VoiceStates = nil
+	g.Presences = nil
+	g.StageInstances = nil
+	g.GuildScheduledEvents = nil
+	g.SoundboardSounds = nil
+	_ = c.State.Guilds.Set(ctx, g.ID, g)
+	for _, r := range roles {
+		_ = c.State.Roles.Set(ctx, cache.CompositeKey{ScopeID: g.ID, EntityID: r.ID}, r)
+	}
+	for _, em := range emojis {
 		if eid, ok := em.ID.Get(); ok && eid != 0 {
-			_ = m.c.State.Emojis.Set(ctx, cache.CompositeKey{ScopeID: g.ID, EntityID: eid}, em)
+			_ = c.State.Emojis.Set(ctx, cache.CompositeKey{ScopeID: g.ID, EntityID: eid}, em)
 		}
 	}
-	return m.c.wrapGuild(*g, false), nil
 }
 
 // ChannelManager provides discord.js-style cached and REST access to channels and threads.
