@@ -63,11 +63,11 @@ func TestLoginAndCallbackHandlers(t *testing.T) {
 		Extra:   "session=abc",
 	})
 
-	// Non-GET rejected with 405.
+	// Non-GET rejected with 405 + Allow: GET.
 	postRec := httptest.NewRecorder()
 	loginH.ServeHTTP(postRec, httptest.NewRequest(http.MethodPost, "/login", nil))
-	if postRec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("POST /login status = %d, want 405", postRec.Code)
+	if postRec.Code != http.StatusMethodNotAllowed || postRec.Header().Get("Allow") != http.MethodGet {
+		t.Fatalf("POST /login = (%d, Allow=%q), want (405, GET)", postRec.Code, postRec.Header().Get("Allow"))
 	}
 
 	// GET /login redirects cleanly with state, PKCE challenge, and browser-bound CSRF cookie.
@@ -209,8 +209,8 @@ func TestLoginAndCallbackHandlers(t *testing.T) {
 	}
 	postCBRec := httptest.NewRecorder()
 	defaultCB.ServeHTTP(postCBRec, httptest.NewRequest(http.MethodPost, "/callback", nil))
-	if postCBRec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("POST callback status = %d, want 405", postCBRec.Code)
+	if postCBRec.Code != http.StatusMethodNotAllowed || postCBRec.Header().Get("Allow") != http.MethodGet {
+		t.Fatalf("POST callback = (%d, Allow=%q), want (405, GET)", postCBRec.Code, postCBRec.Header().Get("Allow"))
 	}
 }
 
