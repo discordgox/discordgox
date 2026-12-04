@@ -1,11 +1,15 @@
 package oauth2
 
 import (
+	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
 	"github.com/discordgox/discordgox/types"
 )
+
+var _ slog.LogValuer = Token{}
 
 // DefaultExpirySkew is subtracted from ExpiresAt in Valid checks so tokens are
 // proactively refreshed shortly before reaching Discord's hard expiration.
@@ -70,6 +74,50 @@ func (t Token) HasScopes(scopes ...types.OAuth2Scope) bool {
 // CanRefresh reports whether the token holds a non-empty RefreshToken.
 func (t Token) CanRefresh() bool {
 	return t.RefreshToken != ""
+}
+
+func redactedSecret(s string) string {
+	if s == "" {
+		return ""
+	}
+	return "[REDACTED]"
+}
+
+// String formats t with AccessToken and RefreshToken redacted.
+func (t Token) String() string {
+	expires := ""
+	if !t.ExpiresAt.IsZero() {
+		expires = t.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	return fmt.Sprintf(
+		"oauth2.Token{TokenType:%q AccessToken:%q RefreshToken:%q Scopes:%v ExpiresAt:%q}",
+		t.TokenType,
+		redactedSecret(t.AccessToken),
+		redactedSecret(t.RefreshToken),
+		[]types.OAuth2Scope(t.Scopes),
+		expires,
+	)
+}
+
+// LogValue implements slog.LogValuer with AccessToken and RefreshToken redacted.
+func (t Token) LogValue() slog.Value {
+	attrs := make([]slog.Attr, 0, 7)
+	attrs = append(attrs,
+		slog.String("token_type", t.TokenType),
+		slog.String("access_token", redactedSecret(t.AccessToken)),
+		slog.String("refresh_token", redactedSecret(t.RefreshToken)),
+		slog.Any("scopes", []types.OAuth2Scope(t.Scopes)),
+	)
+	if !t.ExpiresAt.IsZero() {
+		attrs = append(attrs, slog.Time("expires_at", t.ExpiresAt))
+	}
+	if t.Guild != nil {
+		attrs = append(attrs, slog.Any("guild_id", t.Guild.ID))
+	}
+	if t.Webhook != nil {
+		attrs = append(attrs, slog.Any("webhook_id", t.Webhook.ID))
+	}
+	return slog.GroupValue(attrs...)
 }
 
 // Clone returns an isolated copy of t whose slices and top-level metadata pointers cannot

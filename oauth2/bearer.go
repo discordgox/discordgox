@@ -3,6 +3,7 @@ package oauth2
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -12,14 +13,25 @@ import (
 	"github.com/discordgox/discordgox/types"
 )
 
-func normalizeBearerToken(raw string) string {
+func stripAuthScheme(raw, scheme string) string {
 	trimmed := strings.TrimSpace(raw)
-	return strings.TrimSpace(strings.TrimPrefix(trimmed, "Bearer "))
+	if len(trimmed) > len(scheme) &&
+		strings.EqualFold(trimmed[:len(scheme)], scheme) &&
+		(trimmed[len(scheme)] == ' ' || trimmed[len(scheme)] == '\t') {
+		return strings.TrimSpace(trimmed[len(scheme)+1:])
+	}
+	if strings.EqualFold(trimmed, scheme) {
+		return ""
+	}
+	return trimmed
+}
+
+func normalizeBearerToken(raw string) string {
+	return stripAuthScheme(raw, "Bearer")
 }
 
 func normalizeBotToken(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	return strings.TrimSpace(strings.TrimPrefix(trimmed, "Bot "))
+	return stripAuthScheme(raw, "Bot")
 }
 
 // GetCurrentAuthorization fetches token authorization details via GET /oauth2/@me.
@@ -126,9 +138,11 @@ func (c *Client) AddGuildMember(ctx context.Context, botToken string, guildID, u
 // UserClient binds an OAuth2 Token to Client, enforcing local expiration and scope checks
 // before executing Bearer requests.
 type UserClient struct {
-	client *Client
-	mu     sync.RWMutex
-	token  Token
+	client    *Client
+	mu        sync.RWMutex
+	token     Token
+	refreshMu sync.Mutex
+	inFlight  *refreshCall
 }
 
 // ForToken constructs a scope- and expiry-checked UserClient handle bound to tok.
@@ -149,44 +163,107 @@ func (u *UserClient) Token() Token {
 	return u.token.Clone()
 }
 
-// Refresh refreshes the held token and updates u atomically.
-func (u *UserClient) Refresh(ctx context.Context, opts ...rest.RequestOption) (Token, error) {
-	if u == nil || u.client == nil {
-		return Token{}, ErrMissingClientID
-	}
-	u.mu.RLock()
-	rt := u.token.RefreshToken
-	u.mu.RUnlock()
-
-	refreshed, err := u.client.RefreshToken(ctx, rt, opts...)
-	if err != nil {
-		return Token{}, err
-	}
-	u.mu.Lock()
-	u.token = refreshed.Clone()
-	u.mu.Unlock()
-	return refreshed.Clone(), nil
-}
-
-// EnsureFresh returns the held token if valid within skew, or refreshes and updates it.
-func (u *UserClient) EnsureFresh(ctx context.Context, skew ...time.Duration) (Token, bool, error) {
+func (u *UserClient) doRefresh(ctx context.Context, checkFresh bool, skew []time.Duration, opts []rest.RequestOption) (Token, bool, error) {
 	if u == nil || u.client == nil {
 		return Token{}, false, ErrMissingClientID
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if checkFresh {
+		u.mu.RLock()
+		tok := u.token.Clone()
+		u.mu.RUnlock()
+		if tok.ValidAt(u.client.now(), skew...) {
+			return tok, false, nil
+		}
+	}
+
+	waitForCall := func(call *refreshCall) (Token, bool, error) {
+		select {
+		case <-call.done:
+			if call.err != nil {
+				if checkFresh {
+					return u.Token(), false, call.err
+				}
+				return Token{}, false, call.err
+			}
+			return call.tok.Clone(), true, nil
+		case <-ctx.Done():
+			return Token{}, false, ctx.Err()
+		}
+	}
+
+	u.refreshMu.Lock()
+	if u.inFlight != nil {
+		call := u.inFlight
+		u.refreshMu.Unlock()
+		return waitForCall(call)
+	}
+
 	u.mu.RLock()
 	tok := u.token.Clone()
 	u.mu.RUnlock()
 
-	fresh, refreshed, err := u.client.EnsureFreshToken(ctx, tok, skew...)
-	if err != nil {
-		return tok, false, err
+	if checkFresh {
+		if tok.ValidAt(u.client.now(), skew...) {
+			u.refreshMu.Unlock()
+			return tok, false, nil
+		}
+		if !tok.CanRefresh() {
+			u.refreshMu.Unlock()
+			return tok, false, ErrTokenExpired
+		}
+	} else if strings.TrimSpace(tok.RefreshToken) == "" {
+		u.refreshMu.Unlock()
+		return Token{}, false, ErrMissingRefreshToken
 	}
-	if refreshed {
+	if err := ctx.Err(); err != nil {
+		u.refreshMu.Unlock()
+		return Token{}, false, err
+	}
+
+	call := &refreshCall{done: make(chan struct{})}
+	u.inFlight = call
+	u.refreshMu.Unlock()
+
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	reqOpts := slices.Clone(opts)
+	go func() {
+		defer cancel()
+		defer func() {
+			u.refreshMu.Lock()
+			if u.inFlight == call {
+				u.inFlight = nil
+			}
+			u.refreshMu.Unlock()
+			close(call.done)
+		}()
+
+		refreshed, rerr := u.client.RefreshToken(refreshCtx, tok.RefreshToken, reqOpts...)
+		if rerr != nil {
+			call.err = rerr
+			return
+		}
 		u.mu.Lock()
-		u.token = fresh.Clone()
+		u.token = refreshed.Clone()
 		u.mu.Unlock()
-	}
-	return fresh.Clone(), refreshed, nil
+		call.tok = refreshed.Clone()
+	}()
+
+	return waitForCall(call)
+}
+
+// Refresh refreshes the held token using single-flight deduplication and updates u atomically.
+func (u *UserClient) Refresh(ctx context.Context, opts ...rest.RequestOption) (Token, error) {
+	tok, _, err := u.doRefresh(ctx, false, nil, opts)
+	return tok, err
+}
+
+// EnsureFresh returns the held token if valid within skew, or refreshes and updates it
+// once across concurrent callers via single-flight deduplication.
+func (u *UserClient) EnsureFresh(ctx context.Context, skew ...time.Duration) (Token, bool, error) {
+	return u.doRefresh(ctx, true, skew, nil)
 }
 
 func (u *UserClient) accessTokenForScope(required types.OAuth2Scope) (string, error) {

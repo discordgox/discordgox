@@ -248,23 +248,52 @@ func (c *Client) TokenFor(ctx context.Context, key string, skew ...time.Duration
 			close(call.done)
 		}()
 
-		// Double-check whether a racing refresh already persisted a fresh token.
+		// Double-check whether the token was deleted, replaced, or already refreshed.
 		latest, exists, gerr := c.tokenStore.Get(refreshCtx, key)
-		if gerr == nil && exists {
-			if latest.ValidAt(c.now(), skew...) {
-				call.tok = latest.Clone()
-				return
-			}
-			if latest.CanRefresh() {
-				tok = latest
-			}
+		if gerr != nil {
+			call.err = gerr
+			return
 		}
+		if !exists {
+			call.err = ErrTokenNotFound
+			return
+		}
+		if latest.ValidAt(c.now(), skew...) {
+			call.tok = latest.Clone()
+			return
+		}
+		if !latest.CanRefresh() {
+			call.err = ErrTokenExpired
+			return
+		}
+		tok = latest
 
 		refreshed, rerr := c.RefreshToken(refreshCtx, tok.RefreshToken)
 		if rerr != nil {
 			call.err = rerr
 			return
 		}
+
+		// Re-verify before persisting so a token deleted or replaced while the
+		// refresh HTTP call was in flight is not resurrected or clobbered.
+		current, stillExists, cerr := c.tokenStore.Get(refreshCtx, key)
+		if cerr != nil {
+			call.err = cerr
+			return
+		}
+		if !stillExists {
+			call.err = ErrTokenNotFound
+			return
+		}
+		if current.ValidAt(c.now(), skew...) {
+			call.tok = current.Clone()
+			return
+		}
+		if !current.CanRefresh() || current.RefreshToken != tok.RefreshToken {
+			call.err = ErrTokenExpired
+			return
+		}
+
 		if serr := c.tokenStore.Set(refreshCtx, key, *refreshed); serr != nil {
 			call.err = serr
 			return

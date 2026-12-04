@@ -1,10 +1,14 @@
 package oauth2
 
 import (
+	"bytes"
 	jsonv1 "encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -119,5 +123,82 @@ func TestParseOAuthErrorAndValidation(t *testing.T) {
 	}
 	if c.ClientID() != 123 || c.RedirectURI() != "https://example.com/cb" || c.REST() == nil {
 		t.Fatalf("unexpected client accessors")
+	}
+}
+
+func TestTokenSecretRedaction(t *testing.T) {
+	t.Parallel()
+
+	const acc = "super-secret-access-token"
+	const ref = "super-secret-refresh-token"
+
+	tok := Token{
+		AccessToken:  acc,
+		TokenType:    "Bearer",
+		RefreshToken: ref,
+		Scopes:       types.OAuth2ScopeList{types.ScopeIdentify, types.ScopeGuilds},
+		ExpiresAt:    time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC),
+		Guild:        &types.GuildData{ID: 42, Name: "Guild"},
+		Webhook:      &types.WebhookData{ID: 84},
+	}
+
+	for _, formatted := range []string{
+		tok.String(),
+		fmt.Sprintf("%s", tok),
+		fmt.Sprintf("%v", tok),
+		fmt.Sprintf("%+v", tok),
+	} {
+		if strings.Contains(formatted, acc) || strings.Contains(formatted, ref) {
+			t.Fatalf("Token format leaked secrets: %s", formatted)
+		}
+		if !strings.Contains(formatted, "[REDACTED]") {
+			t.Fatalf("Token format missing [REDACTED]: %s", formatted)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		arg  any
+		json bool
+	}{
+		{name: "text_val", arg: tok},
+		{name: "text_ptr", arg: &tok},
+		{name: "json_val", arg: tok, json: true},
+		{name: "json_ptr", arg: &tok, json: true},
+	} {
+		var buf bytes.Buffer
+		var h slog.Handler = slog.NewTextHandler(&buf, nil)
+		if tc.json {
+			h = slog.NewJSONHandler(&buf, nil)
+		}
+		slog.New(h).Info("token event", "token", tc.arg)
+		out := buf.String()
+		if strings.Contains(out, acc) || strings.Contains(out, ref) {
+			t.Fatalf("%s slog leaked secret: %s", tc.name, out)
+		}
+		if !strings.Contains(out, "[REDACTED]") || !strings.Contains(out, "Bearer") {
+			t.Fatalf("%s slog missing redacted secret or metadata: %s", tc.name, out)
+		}
+	}
+
+	// Empty secrets should stay empty rather than showing [REDACTED].
+	if emptyStr := (Token{TokenType: "Bearer"}).String(); strings.Contains(emptyStr, "[REDACTED]") {
+		t.Fatalf("empty Token redacted empty fields unexpectedly: %s", emptyStr)
+	}
+
+	// JSON v1 and v2 serialization must still emit full secrets.
+	rawV1, err := jsonv1.Marshal(tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawV2, err := jsonv2.Marshal(tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range [][]byte{rawV1, rawV2} {
+		s := string(raw)
+		if !strings.Contains(s, acc) || !strings.Contains(s, ref) {
+			t.Fatalf("JSON serialization unexpectedly redacted secret: %s", s)
+		}
 	}
 }
