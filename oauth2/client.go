@@ -25,6 +25,7 @@ type Config struct {
 	RESTOptions  []rest.ClientOption
 	StateStore   StateStore
 	StateTTL     time.Duration
+	StateCookie  StateCookieConfig
 	TokenStore   TokenStore
 	Logger       *slog.Logger
 	Clock        func() time.Time
@@ -123,6 +124,14 @@ func WithStateTTL(ttl time.Duration) ClientOption {
 	}
 }
 
+// WithStateCookie customizes the browser-bound CSRF state cookie used by LoginHandler and CallbackHandler.
+func WithStateCookie(cookieCfg StateCookieConfig) ClientOption {
+	return func(c *Config) error {
+		c.StateCookie = cookieCfg
+		return nil
+	}
+}
+
 // WithTokenStore configures persistent/shared token storage used by SaveToken, LoadToken, and TokenFor.
 func WithTokenStore(store TokenStore) ClientOption {
 	return func(c *Config) error {
@@ -145,6 +154,7 @@ type Client struct {
 	rest         *rest.Client
 	stateStore   StateStore
 	stateTTL     time.Duration
+	stateCookie  StateCookieConfig
 	tokenStore   TokenStore
 	logger       *slog.Logger
 	now          func() time.Time
@@ -203,6 +213,7 @@ func New(clientID snowflake.ID, clientSecret string, opts ...ClientOption) (*Cli
 		rest:         restClient,
 		stateStore:   cfg.StateStore,
 		stateTTL:     cfg.StateTTL,
+		stateCookie:  normalizeStateCookieConfig(cfg.StateCookie),
 		tokenStore:   cfg.TokenStore,
 		logger:       cfg.Logger,
 		now:          cfg.Clock,

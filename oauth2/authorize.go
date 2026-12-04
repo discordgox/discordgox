@@ -102,6 +102,9 @@ func (c *Client) AuthURL(params AuthURLParams) (string, error) {
 // BeginAuth generates a CSRF state token (when omitted) and PKCE S256 verifier/challenge
 // (when UsePKCE is true or the client has no clientSecret), persists AuthState to StateStore,
 // and returns the authorization URL alongside the state and PKCE secrets.
+//
+// Callers invoking BeginAuth and CompleteAuth directly outside LoginHandler and
+// CallbackHandler should bind state to the initiating user agent session to prevent Login CSRF.
 func (c *Client) BeginAuth(ctx context.Context, params AuthURLParams) (authURL string, state string, pkce PKCE, err error) {
 	if c == nil || c.clientID == 0 {
 		return "", "", PKCE{}, ErrMissingClientID

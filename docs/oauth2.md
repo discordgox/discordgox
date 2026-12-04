@@ -36,12 +36,12 @@ mux.Handle("GET /callback", client.CallbackHandler(oauth2.CallbackHandlerConfig{
 }))
 ```
 
-`LoginHandler` sets `Cache-Control: no-store`, invokes `BeginAuth`, and issues a `302 Found` redirect. `CallbackHandler` consumes the one-time state entry, exchanges the code with any stored PKCE verifier, and invokes `OnSuccess` or `OnError`.
+`LoginHandler` sets `Cache-Control: no-store`, invokes `BeginAuth`, writes a short-lived `HttpOnly; SameSite=Lax` cookie binding a SHA-256 digest of `state` to the browser (customizable with `WithStateCookie(StateCookieConfig)`), and issues a `302 Found` redirect. `CallbackHandler` verifies the cookie in constant time before consuming the one-time state entry, clears the cookie, exchanges the code with any stored PKCE verifier, and invokes `OnSuccess` or `OnError`.
 
 ## Authorize URLs, PKCE S256, and `StateStore`
 
 - `AuthURL(params AuthURLParams)` builds a Discord authorize URL without writing to `StateStore`. It supports `Prompt`, bot `Permissions`, `GuildID`, `DisableGuildSelect`, `IntegrationType`, and explicit PKCE fields.
-- `BeginAuth(ctx, params AuthURLParams)` generates a 256-bit `state` (when `params.State` is empty) and an RFC 7636 `S256` `PKCE` pair (when `UsePKCE` is true or `clientSecret` is empty), then persists `AuthState{RedirectURI, CodeVerifier, Extra, CreatedAt}` with `WithStateTTL` (default `10m`).
+- `BeginAuth(ctx, params AuthURLParams)` generates a 256-bit `state` (when `params.State` is empty) and an RFC 7636 `S256` `PKCE` pair (when `UsePKCE` is true or `clientSecret` is empty), then persists `AuthState{RedirectURI, CodeVerifier, Extra, CreatedAt}` with `WithStateTTL` (default `10m`). Callers using `BeginAuth`/`CompleteAuth` directly outside `LoginHandler`/`CallbackHandler` must bind `state` to the user agent session themselves to prevent Login CSRF.
 - By default, `Client` uses `NewMemoryStateStore(DefaultMaxStateEntries)` (`50_000` entries, concurrency-safe LRU with TTL expiry and atomic `Consume`). For multi-instance deployments, pass a shared backend (such as Redis) via `WithStateStore`.
 
 ## Token Grants, Refresh, and Revocation
