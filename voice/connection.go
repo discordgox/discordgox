@@ -130,7 +130,8 @@ type Connection struct {
 	wsMu sync.RWMutex
 	ws   *websocket.Conn
 
-	writeMu sync.Mutex
+	writeMu      sync.Mutex
+	writeTimeout time.Duration
 
 	hbMu     sync.Mutex
 	hbSentAt time.Time
@@ -579,8 +580,18 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 		sessCancel()
 	}()
 
+	shouldImmediateReconnect := func() bool {
+		return c.forceFreshIdent.Load() || (sessCtx.Err() != nil && parentCtx.Err() == nil)
+	}
+
 	fresh := c.forceFreshIdent.Swap(false)
 	endpoint, token, sessionID, _ := c.snapshotIdentifiers()
+	if strings.TrimSpace(endpoint) == "" {
+		return sessionResult{immediate: true}
+	}
+	if sessCtx.Err() != nil && parentCtx.Err() == nil {
+		return sessionResult{immediate: true}
+	}
 
 	wsURL, err := buildVoiceWSURL(endpoint)
 	if err != nil {
@@ -602,7 +613,7 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 	ws, _, err := websocket.Dial(dialCtx, wsURL, c.cfg.DialOptions)
 	dialCancel()
 	if err != nil {
-		return sessionResult{immediate: c.forceFreshIdent.Load()}
+		return sessionResult{immediate: shouldImmediateReconnect()}
 	}
 
 	ws.SetReadLimit(4 << 20)
@@ -618,7 +629,7 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 			Token:     token,
 			SeqAck:    c.seq.Load(),
 		}); err != nil {
-			return sessionResult{immediate: c.forceFreshIdent.Load()}
+			return sessionResult{immediate: shouldImmediateReconnect()}
 		}
 	} else {
 		c.status.Store(uint32(StatusIdentifying))
@@ -633,14 +644,14 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 			Token:                  token,
 			MaxDaveProtocolVersion: maxDave,
 		}); err != nil {
-			return sessionResult{immediate: c.forceFreshIdent.Load()}
+			return sessionResult{immediate: shouldImmediateReconnect()}
 		}
 	}
 
 	for {
 		msgType, raw, err := ws.Read(sessCtx)
 		if err != nil {
-			if c.forceFreshIdent.Load() || (sessCtx.Err() != nil && parentCtx.Err() == nil) {
+			if shouldImmediateReconnect() {
 				return sessionResult{immediate: true, wasReady: wasReady}
 			}
 			code := int(websocket.CloseStatus(err))
@@ -707,7 +718,7 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 				return sessionResult{fatalErr: fmt.Errorf("voice: decode OpReady: %w", err), wasReady: wasReady}
 			}
 			if err := c.setupUDPAndSelectProtocol(sessCtx, ws, ready); err != nil {
-				return sessionResult{immediate: c.forceFreshIdent.Load(), wasReady: wasReady}
+				return sessionResult{immediate: shouldImmediateReconnect(), wasReady: wasReady}
 			}
 
 		case OpSessionDescription:
@@ -716,7 +727,7 @@ func (c *Connection) runSession(parentCtx context.Context) sessionResult {
 				return sessionResult{fatalErr: fmt.Errorf("voice: decode SessionDescription: %w", err), wasReady: wasReady}
 			}
 			if err := c.activateMedia(sessCtx, ws, desc, &wg); err != nil {
-				if c.forceFreshIdent.Load() || (sessCtx.Err() != nil && parentCtx.Err() == nil) {
+				if shouldImmediateReconnect() {
 					return sessionResult{immediate: true, wasReady: wasReady}
 				}
 				return sessionResult{fatalErr: err, wasReady: wasReady}
@@ -1256,10 +1267,17 @@ func (c *Connection) heartbeatLoop(ctx context.Context, ws *websocket.Conn, inte
 		c.hbMu.Lock()
 		c.hbSentAt = now
 		c.hbMu.Unlock()
-		return c.writeJSON(ctx, ws, OpHeartbeat, HeartbeatData{
+		if err := c.writeJSON(ctx, ws, OpHeartbeat, HeartbeatData{
 			T:      now.UnixMilli(),
 			SeqAck: c.seq.Load(),
-		})
+		}); err != nil {
+			if ctx.Err() == nil {
+				c.logger.Warn("voice heartbeat send failed, closing for reconnect", "guild_id", c.cfg.GuildID, "err", err)
+				_ = ws.Close(websocket.StatusGoingAway, "voice heartbeat write failed")
+			}
+			return err
+		}
+		return nil
 	}
 
 	if err := sendHB(); err != nil {
@@ -1280,6 +1298,13 @@ func (c *Connection) heartbeatLoop(ctx context.Context, ws *websocket.Conn, inte
 	}
 }
 
+func (c *Connection) effectiveWriteTimeout() time.Duration {
+	if c != nil && c.writeTimeout > 0 {
+		return c.writeTimeout
+	}
+	return 10 * time.Second
+}
+
 func (c *Connection) writeJSON(ctx context.Context, ws *websocket.Conn, op VoiceOpcode, d any) error {
 	var rawData jsontext.Value
 	if d != nil {
@@ -1295,7 +1320,7 @@ func (c *Connection) writeJSON(ctx context.Context, ws *websocket.Conn, op Voice
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	wctx, cancel := context.WithTimeout(ctx, c.effectiveWriteTimeout())
 	defer cancel()
 	return ws.Write(wctx, websocket.MessageText, frame)
 }
@@ -1304,7 +1329,7 @@ func (c *Connection) writeBinary(ctx context.Context, ws *websocket.Conn, op Voi
 	frame := BuildClientBinaryFrame(op, payload)
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	wctx, cancel := context.WithTimeout(ctx, c.effectiveWriteTimeout())
 	defer cancel()
 	return ws.Write(wctx, websocket.MessageBinary, frame)
 }
