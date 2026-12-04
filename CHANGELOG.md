@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-04
+
+### Added
+
+- `oauth2.StateCookieConfig`, `oauth2.DefaultStateCookieName`, and `oauth2.WithStateCookie` to customize the browser-bound CSRF cookie used by `LoginHandler` and `CallbackHandler` (#47, PR #54).
+- Redacted `oauth2.Token.String()` and `oauth2.Token.LogValue()` (`slog.LogValuer`) implementations to prevent accidental plaintext token logging (#52, PR #55).
+
+### Changed
+
+- Tightened repository GoDoc comments and documentation prose across packages and `docs/` (`a6eed74`).
+- Documented `context.WithoutCancel(parentCtx)` drain semantics on `gateway.ShardConfig.HandlerQueueSize` (#53, PR #57).
+- Updated `SECURITY.md` supported version policy to `v0.3.x / main` and bumped `rest.Version` (and `discord.Version` / `DefaultUserAgent`) to `0.3.1`.
+
+### Fixed
+
+- **OAuth2 HTTP (`oauth2/http.go`):** Bound OAuth2 `state` to an `HttpOnly; SameSite=Lax` browser cookie (`SHA-256` digest verified in constant time) to prevent Login CSRF, cleared the cookie after verified callbacks, and set `Allow: GET` on HTTP `405 Method Not Allowed` responses (#47, PR #54).
+- **OAuth2 Concurrency & Hygiene (`oauth2/bearer.go`, `oauth2/store.go`):** Added single-flight refresh deduplication to `UserClient.Refresh` and `UserClient.EnsureFresh` (#49, PR #55), prevented `Client.TokenFor` from resurrecting deleted tokens or clobbering replaced tokens before and during HTTP refreshes (#50, PR #55), and normalized `"Bearer "` / `"Bot "` prefixes case-insensitively per RFC 9110 (#52, PR #55).
+- **Voice Lifecycle & Reliability (`voice/connection.go`):** Handled the `Suspend()` vs `runSession()` empty-endpoint race without terminating the connection with `fatalErr` (#48, PR #56), and closed the Voice WebSocket on heartbeat write errors to prevent stalled `ws.Read` loops (#51, PR #56).
+
 ## [0.3.0] - 2026-12-03
 
 ### Added
